@@ -1,5 +1,9 @@
+use crate::image_ops::{Histogram, ImageEdits};
+use crate::util::Callback;
 use gtk4::prelude::*;
-use gtk4::{Box, Button, Label, Orientation, Popover, Scale};
+use gtk4::{
+    Box, Button, CheckButton, DrawingArea, Label, Orientation, Popover, Scale, ScrolledWindow,
+};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -13,19 +17,32 @@ pub struct BottomToolbar {
     btn_zoom_out: Button,
     btn_crop: Button,
     btn_rotate_cw: Button,
-    #[allow(dead_code)]
-    btn_adjust: Button,
+    btn_picker: Button,
     btn_info: Button,
     btn_open_raw: Button,
     btn_trash: Button,
     btn_save: Button,
 
     adjustments_popover: Popover,
+    histogram_area: DrawingArea,
+    histogram_data: Rc<RefCell<Histogram>>,
+    hdr_mode: Rc<Cell<bool>>,
+    exposure_lbl: Label,
+    exposure_val_lbl: Label,
     scale_exposure: Scale,
+    scale_black: Scale,
+    scale_midtones: Scale,
+    scale_white: Scale,
     scale_contrast: Scale,
     scale_saturation: Scale,
     scale_warmth: Scale,
+    scale_hue: Scale,
+    scale_gamma: Scale,
+    chk_pixel_grid: CheckButton,
     resetting_adjustments: Rc<Cell<bool>>,
+
+    on_pixel_grid_toggled: Callback<dyn Fn(bool)>,
+    on_auto_hide_cursor_toggled: Callback<dyn Fn(bool)>,
 }
 
 impl BottomToolbar {
@@ -43,20 +60,16 @@ impl BottomToolbar {
             btn
         };
 
-        // 1. Previous
         let btn_prev = make_btn("go-previous-symbolic", "Previous Image (k / ← / Backspace)");
         container.append(&btn_prev);
 
-        // 2. Filmstrip / Grid toggle (matches sample_ui.jpeg 2nd icon)
         let btn_grid = make_btn("view-grid-symbolic", "Toggle Filmstrip (g)");
         btn_grid.add_css_class("active-highlight");
         container.append(&btn_grid);
 
-        // 3. Zoom in (matches sample_ui.jpeg 3rd icon)
         let btn_zoom_in = make_btn("zoom-in-symbolic", "Zoom In (+ / Ctrl+↑)");
         container.append(&btn_zoom_in);
 
-        // 4. Center Zoom Indicator Dot Button (matches sample_ui.jpeg 4th icon)
         let btn_zoom_indicator = Button::new();
         btn_zoom_indicator.set_has_frame(false);
         btn_zoom_indicator.set_tooltip_text(Some("Toggle Fit / 100% (0 / f)"));
@@ -69,30 +82,30 @@ impl BottomToolbar {
         btn_zoom_indicator.set_child(Some(&dot));
         container.append(&btn_zoom_indicator);
 
-        // 5. Zoom out (matches sample_ui.jpeg 5th icon)
         let btn_zoom_out = make_btn("zoom-out-symbolic", "Zoom Out (- / Ctrl+↓)");
         container.append(&btn_zoom_out);
 
-        // 6. Crop (matches sample_ui.jpeg 6th icon)
         let btn_crop = make_btn("edit-cut-symbolic", "Crop Mode (c)");
         container.append(&btn_crop);
 
-        // 7. Rotate (matches sample_ui.jpeg 7th icon)
         let btn_rotate_cw = make_btn(
             "object-rotate-right-symbolic",
             "Rotate 90° CW (r / Shift+R)",
         );
         container.append(&btn_rotate_cw);
 
-        // 8. Adjustments (matches sample_ui.jpeg 8th icon)
-        let btn_adjust = make_btn("preferences-color-symbolic", "Adjustments (a / e)");
+        let btn_adjust = make_btn("preferences-color-symbolic", "Adjustments & Levels (a / e)");
         container.append(&btn_adjust);
 
-        // 9. Info / EXIF (matches sample_ui.jpeg 9th icon)
+        let btn_picker = make_btn(
+            "color-select-symbolic",
+            "Color Picker (Hold Alt or Shift+C)",
+        );
+        container.append(&btn_picker);
+
         let btn_info = make_btn("dialog-information-symbolic", "Image Info / EXIF (i)");
         container.append(&btn_info);
 
-        // 10. Open RAW in External Editor (Darktable, etc.)
         let btn_open_raw = make_btn(
             "camera-photo-symbolic",
             "Open RAW in External Editor (Ctrl+O / o)",
@@ -100,82 +113,254 @@ impl BottomToolbar {
         btn_open_raw.set_visible(false);
         container.append(&btn_open_raw);
 
-        // 11. Trash (matches sample_ui.jpeg 10th icon)
         let btn_trash = make_btn("user-trash-symbolic", "Move to Trash (Delete / d)");
         container.append(&btn_trash);
 
-        // 11. Save Changes (visible when changes are made)
         let btn_save = make_btn("document-save-symbolic", "Save Changes (Ctrl+S / s)");
         btn_save.add_css_class("toolbar-save-btn");
         btn_save.set_visible(false);
         container.append(&btn_save);
 
-        // Adjustments Popover
+        // Adjustments Popover with Live Histogram + Levels + HDR Exposure + Hue/Gamma + View Options
         let adjustments_popover = Popover::new();
         adjustments_popover.add_css_class("adjustments-panel");
+        adjustments_popover.set_offset(0, -10);
         adjustments_popover.set_parent(&btn_adjust);
 
-        let adj_box = Box::new(Orientation::Vertical, 8);
-        adj_box.set_margin_top(10);
-        adj_box.set_margin_bottom(10);
-        adj_box.set_margin_start(14);
-        adj_box.set_margin_end(14);
-        adj_box.set_size_request(240, -1);
+        let pop_key = gtk4::EventControllerKey::new();
+        pop_key.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let pop_for_key = adjustments_popover.downgrade();
+        pop_key.connect_key_pressed(move |_, key, _, state| {
+            let no_mods = !state.contains(gdk4::ModifierType::CONTROL_MASK)
+                && !state.contains(gdk4::ModifierType::ALT_MASK);
+            if no_mods
+                && matches!(
+                    key,
+                    gdk4::Key::a | gdk4::Key::A | gdk4::Key::e | gdk4::Key::E | gdk4::Key::Escape
+                )
+            {
+                if let Some(p) = pop_for_key.upgrade() {
+                    p.popdown();
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        adjustments_popover.add_controller(pop_key);
+
+        let outer_box = Box::new(Orientation::Vertical, 8);
+        outer_box.set_size_request(280, -1);
 
         let adj_title = Label::new(None);
-        adj_title.set_markup("<b>Adjustments</b>");
+        adj_title.set_markup("<b>Adjustments &amp; Levels</b>");
         adj_title.set_halign(gtk4::Align::Start);
-        adj_box.append(&adj_title);
+        outer_box.append(&adj_title);
 
-        let create_slider = |label_text: &str| -> (Scale, Label) {
+        let histogram_data = Rc::new(RefCell::new(Histogram::default()));
+        let histogram_area = DrawingArea::new();
+        histogram_area.set_content_height(72);
+        histogram_area.set_hexpand(true);
+        histogram_area.add_css_class("histogram-canvas");
+        let h_draw = histogram_data.clone();
+        histogram_area.set_draw_func(move |_, cr, w, h| {
+            let hist = h_draw.borrow();
+            let fw = w as f64;
+            let fh = h as f64;
+            let max_c = hist.max_count.max(1) as f64;
+
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.25);
+            cr.rectangle(0.0, 0.0, fw, fh);
+            let _ = cr.fill();
+
+            let draw_channel = |bins: &[u32; 256], color: (f64, f64, f64, f64)| {
+                cr.set_source_rgba(color.0, color.1, color.2, color.3);
+                cr.move_to(0.0, fh);
+                for (i, &count) in bins.iter().enumerate() {
+                    let x = (i as f64 / 255.0) * fw;
+                    let norm = (count as f64 / max_c).sqrt().clamp(0.0, 1.0);
+                    let y = fh - norm * (fh - 4.0);
+                    cr.line_to(x, y);
+                }
+                cr.line_to(fw, fh);
+                cr.close_path();
+                let _ = cr.fill();
+            };
+
+            draw_channel(&hist.r, (0.95, 0.35, 0.42, 0.32));
+            draw_channel(&hist.g, (0.40, 0.85, 0.50, 0.32));
+            draw_channel(&hist.b, (0.42, 0.62, 0.98, 0.32));
+            draw_channel(&hist.luma, (0.95, 0.96, 1.0, 0.26));
+        });
+        outer_box.append(&histogram_area);
+
+        let adj_box = Box::new(Orientation::Vertical, 4);
+        adj_box.set_margin_end(6);
+
+        let hdr_mode = Rc::new(Cell::new(false));
+        let make_slider = |label_text: &str,
+                           min: f64,
+                           max: f64,
+                           step: f64,
+                           default: f64,
+                           fmt: fn(f64, bool) -> String,
+                           hdr_flag: Rc<Cell<bool>>|
+         -> (Scale, Label, Label) {
             let row = Box::new(Orientation::Horizontal, 8);
             let lbl = Label::new(Some(label_text));
             lbl.set_halign(gtk4::Align::Start);
             lbl.set_hexpand(true);
 
-            let val_lbl = Label::new(Some("0"));
-            val_lbl.set_width_chars(4);
+            let val_lbl = Label::new(Some(&fmt(default, hdr_flag.get())));
+            val_lbl.set_width_chars(7);
             val_lbl.set_xalign(1.0);
 
             row.append(&lbl);
             row.append(&val_lbl);
             adj_box.append(&row);
 
-            let scale = Scale::with_range(Orientation::Horizontal, -100.0, 100.0, 1.0);
-            scale.set_value(0.0);
+            let scale = Scale::with_range(Orientation::Horizontal, min, max, step);
+            scale.set_value(default);
             scale.set_hexpand(true);
             scale.set_draw_value(false);
 
             let val_clone = val_lbl.clone();
             scale.connect_value_changed(move |s| {
-                let v = s.value().round() as i32;
-                val_clone.set_text(&format!("{}", v));
+                val_clone.set_text(&fmt(s.value(), hdr_flag.get()));
             });
 
             adj_box.append(&scale);
-            (scale, val_lbl)
+            (scale, lbl, val_lbl)
         };
 
-        let (scale_exposure, _) = create_slider("Exposure");
-        let (scale_contrast, _) = create_slider("Contrast");
-        let (scale_saturation, _) = create_slider("Saturation");
-        let (scale_warmth, _) = create_slider("Warmth");
+        let (scale_exposure, exposure_lbl, exposure_val_lbl) = make_slider(
+            "Exposure",
+            -100.0,
+            100.0,
+            1.0,
+            0.0,
+            |v, is_hdr| {
+                if is_hdr {
+                    format!("{:+.2} EV", v / 25.0)
+                } else {
+                    format!("{}", v.round() as i32)
+                }
+            },
+            hdr_mode.clone(),
+        );
+        let (scale_black, _, _) = make_slider(
+            "Black Point",
+            0.0,
+            95.0,
+            1.0,
+            0.0,
+            |v, _| format!("{}%", v.round() as i32),
+            hdr_mode.clone(),
+        );
+        let (scale_midtones, _, _) = make_slider(
+            "Midtones",
+            0.2,
+            3.0,
+            0.02,
+            1.0,
+            |v, _| format!("{:.2}", v),
+            hdr_mode.clone(),
+        );
+        let (scale_white, _, _) = make_slider(
+            "White Point",
+            5.0,
+            100.0,
+            1.0,
+            100.0,
+            |v, _| format!("{}%", v.round() as i32),
+            hdr_mode.clone(),
+        );
+        let (scale_contrast, _, _) = make_slider(
+            "Contrast",
+            -100.0,
+            100.0,
+            1.0,
+            0.0,
+            |v, _| format!("{}", v.round() as i32),
+            hdr_mode.clone(),
+        );
+        let (scale_saturation, _, _) = make_slider(
+            "Saturation",
+            -100.0,
+            100.0,
+            1.0,
+            0.0,
+            |v, _| format!("{}", v.round() as i32),
+            hdr_mode.clone(),
+        );
+        let (scale_warmth, _, _) = make_slider(
+            "Warmth",
+            -100.0,
+            100.0,
+            1.0,
+            0.0,
+            |v, _| format!("{}", v.round() as i32),
+            hdr_mode.clone(),
+        );
+        let (scale_hue, _, _) = make_slider(
+            "Hue",
+            -180.0,
+            180.0,
+            1.0,
+            0.0,
+            |v, _| format!("{}°", v.round() as i32),
+            hdr_mode.clone(),
+        );
+        let (scale_gamma, _, _) = make_slider(
+            "Gamma",
+            0.2,
+            3.0,
+            0.02,
+            1.0,
+            |v, _| format!("{:.2}", v),
+            hdr_mode.clone(),
+        );
+
+        let chk_pixel_grid = CheckButton::with_label("Pixel grid at 8×–24× zoom");
+        chk_pixel_grid.set_active(true);
+        chk_pixel_grid.set_margin_top(6);
+        adj_box.append(&chk_pixel_grid);
+
+        let chk_auto_hide_cursor = CheckButton::with_label("Hide pointer after inactivity");
+        chk_auto_hide_cursor.set_active(true);
+        adj_box.append(&chk_auto_hide_cursor);
+
+        let scrolled = ScrolledWindow::new();
+        scrolled.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+        scrolled.set_max_content_height(280);
+        scrolled.set_propagate_natural_height(true);
+        scrolled.set_child(Some(&adj_box));
+        outer_box.append(&scrolled);
 
         let reset_btn = Button::with_label("Reset Adjustments");
-        reset_btn.set_margin_top(8);
-        let se = scale_exposure.clone();
-        let sc = scale_contrast.clone();
-        let ss = scale_saturation.clone();
-        let sw = scale_warmth.clone();
+        reset_btn.set_margin_top(4);
+        let s_exp = scale_exposure.clone();
+        let s_blk = scale_black.clone();
+        let s_mid = scale_midtones.clone();
+        let s_wht = scale_white.clone();
+        let s_con = scale_contrast.clone();
+        let s_sat = scale_saturation.clone();
+        let s_wrm = scale_warmth.clone();
+        let s_hue = scale_hue.clone();
+        let s_gam = scale_gamma.clone();
         reset_btn.connect_clicked(move |_| {
-            se.set_value(0.0);
-            sc.set_value(0.0);
-            ss.set_value(0.0);
-            sw.set_value(0.0);
+            s_exp.set_value(0.0);
+            s_blk.set_value(0.0);
+            s_mid.set_value(1.0);
+            s_wht.set_value(100.0);
+            s_con.set_value(0.0);
+            s_sat.set_value(0.0);
+            s_wrm.set_value(0.0);
+            s_hue.set_value(0.0);
+            s_gam.set_value(1.0);
         });
-        adj_box.append(&reset_btn);
+        outer_box.append(&reset_btn);
 
-        adjustments_popover.set_child(Some(&adj_box));
+        adjustments_popover.set_child(Some(&outer_box));
 
         let pop_clone = adjustments_popover.clone();
         btn_adjust.connect_clicked(move |_| {
@@ -183,6 +368,21 @@ impl BottomToolbar {
                 pop_clone.popdown();
             } else {
                 pop_clone.popup();
+            }
+        });
+
+        let on_pixel_grid_toggled: Callback<dyn Fn(bool)> = Rc::new(RefCell::new(None));
+        let on_auto_hide_cursor_toggled: Callback<dyn Fn(bool)> = Rc::new(RefCell::new(None));
+        let pg_cb = on_pixel_grid_toggled.clone();
+        chk_pixel_grid.connect_toggled(move |c| {
+            if let Some(ref f) = *pg_cb.borrow() {
+                f(c.is_active());
+            }
+        });
+        let ah_cb = on_auto_hide_cursor_toggled.clone();
+        chk_auto_hide_cursor.connect_toggled(move |c| {
+            if let Some(ref f) = *ah_cb.borrow() {
+                f(c.is_active());
             }
         });
 
@@ -195,18 +395,75 @@ impl BottomToolbar {
             btn_zoom_out,
             btn_crop,
             btn_rotate_cw,
-            btn_adjust,
+            btn_picker,
             btn_info,
             btn_open_raw,
             btn_trash,
             btn_save,
             adjustments_popover,
-            resetting_adjustments: Rc::new(Cell::new(false)),
+            histogram_area,
+            histogram_data,
+            hdr_mode,
+            exposure_lbl,
+            exposure_val_lbl,
             scale_exposure,
+            scale_black,
+            scale_midtones,
+            scale_white,
             scale_contrast,
             scale_saturation,
             scale_warmth,
+            scale_hue,
+            scale_gamma,
+            chk_pixel_grid,
+            resetting_adjustments: Rc::new(Cell::new(false)),
+            on_pixel_grid_toggled,
+            on_auto_hide_cursor_toggled,
         }
+    }
+
+    pub fn update_histogram(&self, hist: Histogram) {
+        *self.histogram_data.borrow_mut() = hist;
+        self.histogram_area.queue_draw();
+    }
+
+    pub fn set_hdr_mode(&self, is_hdr: bool) {
+        self.hdr_mode.set(is_hdr);
+        self.exposure_lbl.set_text(if is_hdr {
+            "Exposure (HDR EV)"
+        } else {
+            "Exposure"
+        });
+        let v = self.scale_exposure.value();
+        self.exposure_val_lbl.set_text(&if is_hdr {
+            format!("{:+.2} EV", v / 25.0)
+        } else {
+            format!("{}", v.round() as i32)
+        });
+    }
+
+    pub fn set_picker_active(&self, active: bool) {
+        if active {
+            self.btn_picker.add_css_class("active-highlight");
+        } else {
+            self.btn_picker.remove_css_class("active-highlight");
+        }
+    }
+
+    pub fn set_pixel_grid_checked(&self, enabled: bool) {
+        self.chk_pixel_grid.set_active(enabled);
+    }
+
+    pub fn connect_picker<F: Fn() + 'static>(&self, f: F) {
+        self.btn_picker.connect_clicked(move |_| f());
+    }
+
+    pub fn connect_pixel_grid_toggled<F: Fn(bool) + 'static>(&self, f: F) {
+        *self.on_pixel_grid_toggled.borrow_mut() = Some(std::boxed::Box::new(f));
+    }
+
+    pub fn connect_auto_hide_cursor_toggled<F: Fn(bool) + 'static>(&self, f: F) {
+        *self.on_auto_hide_cursor_toggled.borrow_mut() = Some(std::boxed::Box::new(f));
     }
 
     pub fn connect_open_raw<F: Fn() + 'static>(&self, callback: F) {
@@ -266,6 +523,14 @@ impl BottomToolbar {
         }
     }
 
+    pub fn is_adjustments_open(&self) -> bool {
+        self.adjustments_popover.is_visible()
+    }
+
+    pub fn close_adjustments(&self) {
+        self.adjustments_popover.popdown();
+    }
+
     pub fn set_crop_active(&self, active: bool) {
         if active {
             self.btn_crop.add_css_class("active-highlight");
@@ -310,48 +575,64 @@ impl BottomToolbar {
         self.btn_trash.connect_clicked(move |_| f());
     }
 
-    pub fn connect_adjustments_changed<F: Fn(f64, f64, f64, f64) + 'static>(&self, f: F) {
+    pub fn connect_adjustments_changed<F: Fn(&ImageEdits) + 'static>(&self, f: F) {
         let f = Rc::new(f);
+        let resetting = self.resetting_adjustments.clone();
         let se = self.scale_exposure.clone();
+        let sb = self.scale_black.clone();
+        let sm = self.scale_midtones.clone();
+        let swt = self.scale_white.clone();
         let sc = self.scale_contrast.clone();
         let ss = self.scale_saturation.clone();
         let sw = self.scale_warmth.clone();
+        let sh = self.scale_hue.clone();
+        let sg = self.scale_gamma.clone();
 
-        let trigger = {
-            let resetting = self.resetting_adjustments.clone();
-            let f = f.clone();
-            let se = se.clone();
-            let sc = sc.clone();
-            let ss = ss.clone();
-            let sw = sw.clone();
-            move || {
-                if !resetting.get() {
-                    f(se.value(), sc.value(), ss.value(), sw.value());
-                }
+        let trigger = Rc::new(RefCell::new(move || {
+            if !resetting.get() {
+                let edits = ImageEdits {
+                    exposure: se.value(),
+                    black_point: sb.value() / 100.0,
+                    midtones: sm.value(),
+                    white_point: swt.value() / 100.0,
+                    contrast: sc.value(),
+                    saturation: ss.value(),
+                    warmth: sw.value(),
+                    hue: sh.value(),
+                    gamma: sg.value(),
+                    ..Default::default()
+                };
+                f(&edits);
             }
-        };
+        }));
 
-        let trig1 = Rc::new(RefCell::new(trigger));
-        let t1 = trig1.clone();
-        self.scale_exposure
-            .connect_value_changed(move |_| (t1.borrow())());
-        let t2 = trig1.clone();
-        self.scale_contrast
-            .connect_value_changed(move |_| (t2.borrow())());
-        let t3 = trig1.clone();
-        self.scale_saturation
-            .connect_value_changed(move |_| (t3.borrow())());
-        let t4 = trig1.clone();
-        self.scale_warmth
-            .connect_value_changed(move |_| (t4.borrow())());
+        for scale in [
+            &self.scale_exposure,
+            &self.scale_black,
+            &self.scale_midtones,
+            &self.scale_white,
+            &self.scale_contrast,
+            &self.scale_saturation,
+            &self.scale_warmth,
+            &self.scale_hue,
+            &self.scale_gamma,
+        ] {
+            let t = trigger.clone();
+            scale.connect_value_changed(move |_| (t.borrow())());
+        }
     }
 
     pub fn reset_adjustments_ui(&self) {
         self.resetting_adjustments.set(true);
         self.scale_exposure.set_value(0.0);
+        self.scale_black.set_value(0.0);
+        self.scale_midtones.set_value(1.0);
+        self.scale_white.set_value(100.0);
         self.scale_contrast.set_value(0.0);
         self.scale_saturation.set_value(0.0);
         self.scale_warmth.set_value(0.0);
+        self.scale_hue.set_value(0.0);
+        self.scale_gamma.set_value(1.0);
         self.resetting_adjustments.set(false);
     }
 }

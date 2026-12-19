@@ -1,11 +1,17 @@
 mod albums;
 mod app;
+mod bng_loader;
 mod crop_bar;
+mod dds_bar;
+mod dds_loader;
 mod external_editor;
 mod filmstrip;
+mod heif_loader;
 mod home;
 mod image_loader;
 mod image_ops;
+mod media_bar;
+mod media_loader;
 mod metadata;
 mod raw_loader;
 mod shortcuts;

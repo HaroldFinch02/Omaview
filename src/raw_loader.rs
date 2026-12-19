@@ -6,7 +6,24 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 pub const RAW_EXTENSIONS: &[&str] = &[
-    "arw", "cr2", "cr3", "nef", "nrw", "raf", "rw2", "orf", "dng", "pef", "3fr", "iiq",
+    "arw", "srf", "sr2", // Sony
+    "cr2", "cr3", "crw", // Canon
+    "nef", "nrw", // Nikon
+    "raf", // Fujifilm
+    "rw2", // Panasonic / Lumix
+    "orf", // Olympus / OM System
+    "dng", // Adobe / Leica / Hasselblad / Pentax
+    "pef", // Pentax
+    "3fr", "iiq", // Hasselblad / Phase One
+    "mrw", // Minolta / Konica Minolta
+    "dcr", "kdc", // Kodak
+    "mef", "mos", // Mamiya / Leaf
+    "srw", // Samsung
+    "erf", // Epson
+    "rwl", // Leica
+    "x3f", // Sigma
+    "bay", // Casio
+    "cap", // Phase One
 ];
 
 pub fn is_raw_image(path: &Path) -> bool {
@@ -22,8 +39,11 @@ pub fn raw_format_badge(path: &Path) -> &'static str {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         match ext.to_ascii_lowercase().as_str() {
             "arw" => "ARW",
+            "srf" => "SRF",
+            "sr2" => "SR2",
             "cr2" => "CR2",
             "cr3" => "CR3",
+            "crw" => "CRW",
             "nef" | "nrw" => "NEF",
             "raf" => "RAF",
             "rw2" => "RW2",
@@ -32,6 +52,17 @@ pub fn raw_format_badge(path: &Path) -> &'static str {
             "pef" => "PEF",
             "3fr" => "3FR",
             "iiq" => "IIQ",
+            "mrw" => "MRW",
+            "dcr" => "DCR",
+            "kdc" => "KDC",
+            "mef" => "MEF",
+            "mos" => "MOS",
+            "srw" => "SRW",
+            "erf" => "ERF",
+            "rwl" => "RWL",
+            "x3f" => "X3F",
+            "bay" => "BAY",
+            "cap" => "CAP",
             _ => "RAW",
         }
     } else {
@@ -43,7 +74,9 @@ pub fn find_companion_jpeg(raw_path: &Path) -> Option<PathBuf> {
     let stem = raw_path.file_stem()?.to_str()?;
     let parent = raw_path.parent()?;
 
-    for ext in &["jpg", "jpeg", "JPG", "JPEG"] {
+    for ext in &[
+        "jpg", "jpeg", "JPG", "JPEG", "hif", "HIF", "heic", "HEIC", "heif", "HEIF",
+    ] {
         let candidate = parent.join(format!("{}.{}", stem, ext));
         if candidate.is_file() {
             return Some(candidate);
@@ -478,11 +511,17 @@ mod tests {
         assert!(is_raw_image(Path::new("photo.ARW")));
         assert!(is_raw_image(Path::new("photo.cr2")));
         assert!(is_raw_image(Path::new("photo.cr3")));
+        assert!(is_raw_image(Path::new("photo.crw")));
         assert!(is_raw_image(Path::new("photo.nef")));
         assert!(is_raw_image(Path::new("photo.dng")));
         assert!(is_raw_image(Path::new("photo.raf")));
         assert!(is_raw_image(Path::new("photo.rw2")));
         assert!(is_raw_image(Path::new("photo.orf")));
+        assert!(is_raw_image(Path::new("photo.sr2")));
+        assert!(is_raw_image(Path::new("photo.srf")));
+        assert!(is_raw_image(Path::new("photo.mrw")));
+        assert!(is_raw_image(Path::new("photo.srw")));
+        assert!(is_raw_image(Path::new("photo.dcr")));
         assert!(!is_raw_image(Path::new("photo.jpg")));
         assert!(!is_raw_image(Path::new("photo.png")));
         assert!(!is_raw_image(Path::new("photo.webp")));
@@ -492,11 +531,14 @@ mod tests {
     fn test_raw_format_badge() {
         assert_eq!(raw_format_badge(Path::new("test.arw")), "ARW");
         assert_eq!(raw_format_badge(Path::new("test.cr3")), "CR3");
+        assert_eq!(raw_format_badge(Path::new("test.crw")), "CRW");
         assert_eq!(raw_format_badge(Path::new("test.nef")), "NEF");
         assert_eq!(raw_format_badge(Path::new("test.dng")), "DNG");
         assert_eq!(raw_format_badge(Path::new("test.raf")), "RAF");
         assert_eq!(raw_format_badge(Path::new("test.rw2")), "RW2");
         assert_eq!(raw_format_badge(Path::new("test.orf")), "ORF");
+        assert_eq!(raw_format_badge(Path::new("test.sr2")), "SR2");
+        assert_eq!(raw_format_badge(Path::new("test.mrw")), "MRW");
     }
 
     #[test]
@@ -507,13 +549,20 @@ mod tests {
         let raw_file = temp_dir.join("DSC_0001.ARW");
         let companion_file = temp_dir.join("DSC_0001.JPG");
         let other_file = temp_dir.join("DSC_0002.ARW");
+        let heif_raw = temp_dir.join("DSC_0003.CR3");
+        let companion_hif = temp_dir.join("DSC_0003.HIF");
 
         let _ = File::create(&raw_file);
         let _ = File::create(&companion_file);
         let _ = File::create(&other_file);
+        let _ = File::create(&heif_raw);
+        let _ = File::create(&companion_hif);
 
         let found = find_companion_jpeg(&raw_file);
         assert_eq!(found, Some(companion_file.clone()));
+
+        let found_hif = find_companion_jpeg(&heif_raw);
+        assert_eq!(found_hif, Some(companion_hif.clone()));
 
         let not_found = find_companion_jpeg(&other_file);
         assert_eq!(not_found, None);

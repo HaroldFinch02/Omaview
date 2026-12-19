@@ -8,10 +8,14 @@ pub enum AppAction {
     Home,
     NextImage,
     PrevImage,
+    SpaceKey,
+    StepFramePrev,
+    StepFrameNext,
     ZoomIn,
     ZoomOut,
     Zoom100,
     ZoomFit,
+    ZoomFill,
     RotateCw,
     RotateCcw,
     FlipH,
@@ -22,6 +26,11 @@ pub enum AppAction {
     CropRatioSquare,
     CropRatio16_9,
     ToggleAdjustments,
+    ToggleColorPicker,
+    ColorPickerHold(bool),
+    TogglePixelGrid,
+    TrimIn,
+    TrimOut,
     ToggleInfo,
     Trash,
     ToggleZen,
@@ -41,24 +50,38 @@ pub fn create_key_controller<F: Fn(AppAction) -> glib::Propagation + 'static>(
     let controller = EventControllerKey::new();
     controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
 
+    let handler_rc = std::rc::Rc::new(handler);
+    let h_press = handler_rc.clone();
     controller.connect_key_pressed(move |controller, key, _keycode, state| {
-        // Popover text fields and adjustment sliders must receive their own keys.
+        // Popover text fields receive all keys; sliders keep navigation/arrow keys
+        // while still allowing Escape and a/e to close the Adjustments popover.
         if let Some(window) = controller
             .widget()
             .and_then(|w| w.downcast::<Window>().ok())
             && let Some(focus) = gtk4::prelude::GtkWindowExt::focus(&window)
-            && (focus.is::<gtk4::Editable>()
-                || focus.is::<gtk4::TextView>()
-                || focus.is::<gtk4::Range>())
         {
-            return glib::Propagation::Proceed;
+            if focus.is::<gtk4::Editable>() || focus.is::<gtk4::TextView>() {
+                return glib::Propagation::Proceed;
+            }
+            if focus.is::<gtk4::Range>()
+                && !matches!(
+                    key,
+                    Key::Escape | Key::a | Key::A | Key::e | Key::E | Key::q | Key::Q
+                )
+            {
+                return glib::Propagation::Proceed;
+            }
         }
         let is_ctrl = state.contains(gdk4::ModifierType::CONTROL_MASK);
         let is_shift = state.contains(gdk4::ModifierType::SHIFT_MASK);
 
         let action = match key {
+            Key::Alt_L | Key::Alt_R => Some(AppAction::ColorPickerHold(true)),
             Key::Home => Some(AppAction::Home),
-            Key::j | Key::Right | Key::space => Some(AppAction::NextImage),
+            Key::space => Some(AppAction::SpaceKey),
+            Key::Left if is_shift => Some(AppAction::StepFramePrev),
+            Key::Right if is_shift => Some(AppAction::StepFrameNext),
+            Key::j | Key::Right => Some(AppAction::NextImage),
             Key::k | Key::Left | Key::BackSpace => Some(AppAction::PrevImage),
 
             Key::plus | Key::equal | Key::KP_Add => Some(AppAction::ZoomIn),
@@ -70,6 +93,7 @@ pub fn create_key_controller<F: Fn(AppAction) -> glib::Propagation + 'static>(
             Key::_0 | Key::KP_0 => Some(AppAction::Zoom100),
             Key::_1 | Key::KP_1 => Some(AppAction::CropRatioSquare),
             Key::_2 | Key::KP_2 => Some(AppAction::CropRatio16_9),
+            Key::_3 | Key::KP_3 => Some(AppAction::Zoom100),
             Key::f | Key::F => Some(AppAction::ZoomFit),
 
             Key::r if !is_shift => Some(AppAction::RotateCw),
@@ -78,8 +102,13 @@ pub fn create_key_controller<F: Fn(AppAction) -> glib::Propagation + 'static>(
             Key::h | Key::H => Some(AppAction::FlipH),
             Key::v | Key::V => Some(AppAction::FlipV),
 
-            Key::c | Key::C => Some(AppAction::ToggleCrop),
+            Key::c | Key::C if !is_shift => Some(AppAction::ToggleCrop),
+            Key::C | Key::c if is_shift => Some(AppAction::ToggleColorPicker),
             Key::Return | Key::KP_Enter => Some(AppAction::ApplyCrop),
+
+            Key::p | Key::P => Some(AppAction::TogglePixelGrid),
+            Key::bracketleft => Some(AppAction::TrimIn),
+            Key::bracketright => Some(AppAction::TrimOut),
 
             Key::a | Key::A | Key::e | Key::E => Some(AppAction::ToggleAdjustments),
             Key::i | Key::I => Some(AppAction::ToggleInfo),
@@ -104,9 +133,15 @@ pub fn create_key_controller<F: Fn(AppAction) -> glib::Propagation + 'static>(
         };
 
         if let Some(act) = action {
-            handler(act)
+            h_press(act)
         } else {
             glib::Propagation::Proceed
+        }
+    });
+
+    controller.connect_key_released(move |_, key, _keycode, _state| {
+        if matches!(key, Key::Alt_L | Key::Alt_R) {
+            let _ = handler_rc(AppAction::ColorPickerHold(false));
         }
     });
 
@@ -118,8 +153,8 @@ pub fn show_shortcuts_dialog(parent: &impl IsA<Window>) {
         .transient_for(parent)
         .modal(true)
         .title("Keyboard Shortcuts")
-        .default_width(380)
-        .default_height(480)
+        .default_width(420)
+        .default_height(560)
         .build();
 
     dialog.add_css_class("floating-pill");
@@ -137,23 +172,31 @@ pub fn show_shortcuts_dialog(parent: &impl IsA<Window>) {
 
     let shortcuts = [
         ("Home", "Return to Albums / Home screen"),
-        ("j / → / Space", "Next image"),
-        ("k / ← / Backspace", "Previous image"),
+        ("j / →", "Next image / video"),
+        ("k / ← / Backspace", "Previous image / video"),
+        ("Space", "Play/Pause (media) or Next (still)"),
+        ("Shift+← / Shift+→", "Step frame backward / forward"),
+        ("[ / ]", "Set video trim start / end"),
         ("+ / = / Ctrl+↑", "Zoom in"),
         ("- / Ctrl+↓", "Zoom out"),
-        ("0", "100% Actual size"),
-        ("f", "Fit to window"),
+        ("1 / 2 / 3", "Fit / Fill / 1:1 (or crop ratios in crop)"),
+        ("0 / f", "100% Actual size / Fit to window"),
+        (
+            "Hold Alt / Shift+C",
+            "Color picker (HDR float, HEX, RGB, HSL)",
+        ),
+        ("p", "Toggle pixel grid (8×–24× zoom)"),
         ("r / R", "Rotate CW / CCW"),
         ("h / v", "Flip Horizontal / Vertical"),
         ("c / Enter", "Crop mode / Apply crop"),
-        ("a / e", "Adjustments drawer"),
-        ("i", "Image details / EXIF"),
+        ("a / e", "Adjustments & Levels histogram"),
+        ("i", "Image / DDS / Media details & EXIF"),
         ("Delete / d", "Move to trash (gio safe)"),
         ("Tab / z", "Zen mode (hide chrome)"),
         ("g", "Toggle filmstrip"),
-        ("s", "Save changes"),
-        ("o", "Open RAW in external editor"),
-        ("Shift+O", "Choose RAW external editor"),
+        ("s / Ctrl+S", "Save changes (Copy / Overwrite)"),
+        ("o / Shift+O", "Open / choose RAW external editor"),
+        ("Right-click", "Context menu (copy, reveal, wallpaper)"),
         ("F11", "Toggle fullscreen"),
         ("q / Esc", "Quit / Close drawer"),
     ];

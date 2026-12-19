@@ -1,16 +1,24 @@
+use crate::image_loader::{DecodedImage, rgba_to_cairo_surface};
+use crate::image_ops::{ColorFormat, ColorSample, Histogram, ImageEdits, apply_all_edits_with_hdr};
 use crate::util::Callback;
 use gtk4::prelude::*;
 use gtk4::{
-    DrawingArea, DropTarget, EventControllerScroll, EventControllerScrollFlags, GestureClick,
-    GestureDrag,
+    DrawingArea, DropTarget, EventControllerMotion, EventControllerScroll,
+    EventControllerScrollFlags, GestureClick, GestureDrag,
 };
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
-use crate::image_loader::{DecodedImage, rgba_to_cairo_surface};
-use crate::image_ops::{ImageEdits, apply_all_edits};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum FitMode {
+    Fit,
+    Fill,
+    OneToOne,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[allow(dead_code)]
@@ -49,6 +57,8 @@ enum CropHandle {
 pub struct ViewportState {
     pub image: Option<Arc<DecodedImage>>,
     pub rendered_surface: Option<cairo::ImageSurface>,
+    pub rendered_rgba: Option<Arc<image::RgbaImage>>,
+    pub mip_surface: Option<(cairo::ImageSurface, f64)>, // (half-scale area-averaged surface, scale)
     pub rendered_width: u32,
     pub rendered_height: u32,
 
@@ -57,6 +67,7 @@ pub struct ViewportState {
     pub zoom: f64,
     display_zoom: f64,
     pub is_fit: bool,
+    pub fit_mode: FitMode,
     pub pan_x: f64,
     pub pan_y: f64,
 
@@ -70,6 +81,19 @@ pub struct ViewportState {
     pub crop_rect: [f64; 4], // [x, y, w, h] normalized 0.0 .. 1.0
     crop_active_handle: CropHandle,
     crop_drag_start_rect: [f64; 4],
+
+    // Inspection & Polish
+    pub pixel_grid_enabled: bool,
+    pub color_picker_active: bool,
+    pub color_picker_pinned: bool,
+    pub color_picker_format: ColorFormat,
+    pub color_picker_show_original: bool,
+    pub pointer_x: f64,
+    pub pointer_y: f64,
+    pub pointer_inside: bool,
+    pub auto_hide_cursor: bool,
+    pub accent_rgb: (f64, f64, f64),
+    pub cursor_hide_source: Option<glib::SourceId>,
 }
 
 #[derive(Clone)]
@@ -79,12 +103,15 @@ pub struct Viewport {
     on_zoom_changed: Callback<dyn Fn(u32)>,
     on_crop_applied: Callback<dyn Fn()>,
     on_drop_files: Callback<dyn Fn(Vec<PathBuf>)>,
+    on_histogram: Callback<dyn Fn(Histogram)>,
+    on_toast: Callback<dyn Fn(&str)>,
+    on_context_menu: Callback<dyn Fn(f64, f64)>,
     rendering: Rc<Cell<bool>>,
     zoom_animating: Rc<Cell<bool>>,
 }
 
 fn draw_rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
-    let r = r.min(w / 2.0).min(h / 2.0);
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
     cr.new_sub_path();
     cr.arc(x + w - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
     cr.arc(x + w - r, y + h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
@@ -103,6 +130,291 @@ fn draw_rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64
         3.0 * std::f64::consts::FRAC_PI_2,
     );
     cr.close_path();
+}
+
+/// Generates a clean box-averaged mip surface for sharp zoomed-out display without aliasing.
+fn build_area_mip_surface(rgba: &image::RgbaImage) -> Option<(cairo::ImageSurface, f64)> {
+    let (w, h) = rgba.dimensions();
+    if w < 128 && h < 128 {
+        return None;
+    }
+    let scale = 0.5f64;
+    let mw = (w / 2).max(1);
+    let mh = (h / 2).max(1);
+    let mut data = vec![0u8; (mw as usize) * (mh as usize) * 4];
+    let src = rgba.as_raw();
+    let sw = w as usize;
+    for y in 0..mh as usize {
+        let sy = y * 2;
+        for x in 0..mw as usize {
+            let sx = x * 2;
+            let mut r = 0u32;
+            let mut g = 0u32;
+            let mut b = 0u32;
+            let mut a = 0u32;
+            for dy in 0..2 {
+                let ry = (sy + dy).min(h as usize - 1);
+                for dx in 0..2 {
+                    let rx = (sx + dx).min(sw - 1);
+                    let idx = (ry * sw + rx) * 4;
+                    r += src[idx] as u32;
+                    g += src[idx + 1] as u32;
+                    b += src[idx + 2] as u32;
+                    a += src[idx + 3] as u32;
+                }
+            }
+            let pr = r / 4;
+            let pg = g / 4;
+            let pb = b / 4;
+            let pa = a / 4;
+            let di = (y * mw as usize + x) * 4;
+            if pa == 255 {
+                data[di] = pb as u8;
+                data[di + 1] = pg as u8;
+                data[di + 2] = pr as u8;
+                data[di + 3] = 255;
+            } else if pa == 0 {
+                data[di..di + 4].fill(0);
+            } else {
+                data[di] = ((pb * pa + 127) / 255) as u8;
+                data[di + 1] = ((pg * pa + 127) / 255) as u8;
+                data[di + 2] = ((pr * pa + 127) / 255) as u8;
+                data[di + 3] = pa as u8;
+            }
+        }
+    }
+    let surf = crate::image_loader::cairo_owned_data_to_surface(data, mw, mh).ok()?;
+    Some((surf, scale))
+}
+
+fn map_display_to_original_norm(nx: f64, ny: f64, edits: &ImageEdits) -> (f64, f64) {
+    let mut x = nx.clamp(0.0, 0.999999);
+    let mut y = ny.clamp(0.0, 0.999999);
+    if edits.flip_h {
+        x = 1.0 - x;
+    }
+    if edits.flip_v {
+        y = 1.0 - y;
+    }
+    let (rx, ry) = match edits.rotation {
+        90 => (y, 1.0 - x),
+        180 => (1.0 - x, 1.0 - y),
+        270 => (1.0 - y, x),
+        _ => (x, y),
+    };
+    let [ox, oy, ow, oh] = edits.crop_rect.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+    (ox + rx * ow, oy + ry * oh)
+}
+
+fn sample_pixel_pair(s: &ViewportState, px: u32, py: u32) -> Option<(ColorSample, ColorSample)> {
+    let edited_rgba = s.rendered_rgba.as_ref()?;
+    if px >= edited_rgba.width() || py >= edited_rgba.height() {
+        return None;
+    }
+    let ed_px = edited_rgba.get_pixel(px, py).0;
+    let edited_sample = ColorSample::from_u8(ed_px);
+
+    let nx = (px as f64 + 0.5) / edited_rgba.width().max(1) as f64;
+    let ny = (py as f64 + 0.5) / edited_rgba.height().max(1) as f64;
+    let (onx, ony) = map_display_to_original_norm(nx, ny, &s.edits);
+
+    let original_sample = if let Some(ref img) = s.image {
+        if let Some(ref hdr) = img.hdr {
+            let hx = (onx * hdr.width as f64)
+                .floor()
+                .clamp(0.0, hdr.width.saturating_sub(1) as f64) as usize;
+            let hy = (ony * hdr.height as f64)
+                .floor()
+                .clamp(0.0, hdr.height.saturating_sub(1) as f64) as usize;
+            let float_rgba = hdr.pixels[hy * hdr.width as usize + hx];
+            let srgb = [
+                (crate::image_ops::linear_to_srgb(float_rgba[0]) * 255.0).round() as u8,
+                (crate::image_ops::linear_to_srgb(float_rgba[1]) * 255.0).round() as u8,
+                (crate::image_ops::linear_to_srgb(float_rgba[2]) * 255.0).round() as u8,
+                (float_rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+            ];
+            ColorSample::from_hdr(float_rgba, srgb)
+        } else {
+            let ow = img.image.width().max(1);
+            let oh = img.image.height().max(1);
+            let ox = (onx * ow as f64).floor().clamp(0.0, (ow - 1) as f64) as u32;
+            let oy = (ony * oh as f64).floor().clamp(0.0, (oh - 1) as f64) as u32;
+            let p = image::GenericImageView::get_pixel(&*img.image, ox, oy).0;
+            ColorSample::from_u8(p)
+        }
+    } else {
+        edited_sample
+    };
+
+    Some((original_sample, edited_sample))
+}
+
+fn draw_color_picker_hud(
+    cr: &cairo::Context,
+    s: &ViewportState,
+    viewport: (f64, f64),
+    img_rect: (f64, f64, f64, f64),
+) {
+    let (vw, vh) = viewport;
+    let (origin_x, origin_y, dw, dh) = img_rect;
+    if !s.pointer_inside || dw <= 0.0 || dh <= 0.0 {
+        return;
+    }
+    let rx = s.pointer_x - origin_x;
+    let ry = s.pointer_y - origin_y;
+    if rx < 0.0 || ry < 0.0 || rx >= dw || ry >= dh {
+        return;
+    }
+    let px = (rx / s.display_zoom).floor() as i32;
+    let py = (ry / s.display_zoom).floor() as i32;
+    if px < 0 || py < 0 {
+        return;
+    }
+    let Some((orig_sample, edited_sample)) = sample_pixel_pair(s, px as u32, py as u32) else {
+        return;
+    };
+    let active_sample = if s.color_picker_show_original {
+        orig_sample
+    } else {
+        edited_sample
+    };
+    let rgba = match s.rendered_rgba.as_ref() {
+        Some(r) => r,
+        None => return,
+    };
+
+    let card_w = 248.0;
+    let card_h = 104.0;
+    let mut cx = s.pointer_x + 22.0;
+    let mut cy = s.pointer_y + 22.0;
+    if cx + card_w > vw - 10.0 {
+        cx = (s.pointer_x - card_w - 22.0).max(10.0);
+    }
+    if cy + card_h > vh - 10.0 {
+        cy = (s.pointer_y - card_h - 22.0).max(10.0);
+    }
+
+    // Glass card background
+    cr.save().ok();
+    draw_rounded_rect(cr, cx, cy, card_w, card_h, 12.0);
+    cr.set_source_rgba(0.06, 0.07, 0.10, 0.90);
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.24);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+
+    // 7x7 Loupe preview
+    let loupe_x = cx + 10.0;
+    let loupe_y = cy + 10.0;
+    let cell = 9.0;
+    let grid_sz = cell * 7.0;
+    cr.save().ok();
+    draw_rounded_rect(cr, loupe_x, loupe_y, grid_sz, grid_sz, 6.0);
+    cr.clip();
+    for dy in -3..=3 {
+        for dx in -3..=3 {
+            let sx = px + dx;
+            let sy = py + dy;
+            if sx >= 0 && sy >= 0 && (sx as u32) < rgba.width() && (sy as u32) < rgba.height() {
+                let p = rgba.get_pixel(sx as u32, sy as u32).0;
+                cr.set_source_rgba(
+                    p[0] as f64 / 255.0,
+                    p[1] as f64 / 255.0,
+                    p[2] as f64 / 255.0,
+                    1.0,
+                );
+            } else {
+                cr.set_source_rgba(0.12, 0.12, 0.15, 1.0);
+            }
+            cr.rectangle(
+                loupe_x + (dx + 3) as f64 * cell,
+                loupe_y + (dy + 3) as f64 * cell,
+                cell,
+                cell,
+            );
+            let _ = cr.fill();
+        }
+    }
+    cr.restore().ok();
+
+    // Center pixel highlight
+    let (ar, ag, ab) = s.accent_rgb;
+    cr.set_source_rgba(ar, ag, ab, 0.95);
+    cr.set_line_width(1.5);
+    cr.rectangle(loupe_x + 3.0 * cell, loupe_y + 3.0 * cell, cell, cell);
+    let _ = cr.stroke();
+
+    // Split swatch: left = Original/Loaded, right = Edited/Screen
+    let sw_x = loupe_x;
+    let sw_y = loupe_y + grid_sz + 6.0;
+    let sw_w = grid_sz / 2.0;
+    cr.set_source_rgba(
+        orig_sample.srgb[0] as f64 / 255.0,
+        orig_sample.srgb[1] as f64 / 255.0,
+        orig_sample.srgb[2] as f64 / 255.0,
+        1.0,
+    );
+    cr.rectangle(sw_x, sw_y, sw_w, 12.0);
+    let _ = cr.fill();
+    cr.set_source_rgba(
+        edited_sample.srgb[0] as f64 / 255.0,
+        edited_sample.srgb[1] as f64 / 255.0,
+        edited_sample.srgb[2] as f64 / 255.0,
+        1.0,
+    );
+    cr.rectangle(sw_x + sw_w, sw_y, sw_w, 12.0);
+    let _ = cr.fill();
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.3);
+    cr.set_line_width(0.8);
+    cr.rectangle(sw_x, sw_y, grid_sz, 12.0);
+    let _ = cr.stroke();
+
+    // Text values
+    let tx = loupe_x + grid_sz + 12.0;
+    cr.select_font_face(
+        "monospace",
+        cairo::FontSlant::Normal,
+        cairo::FontWeight::Bold,
+    );
+    cr.set_font_size(11.5);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
+    cr.move_to(tx, cy + 24.0);
+    let src_tag = if s.color_picker_show_original {
+        "LOADED"
+    } else {
+        "EDITED"
+    };
+    let _ = cr.show_text(&format!("{} · {}", s.color_picker_format.label(), src_tag));
+
+    cr.set_font_size(12.0);
+    cr.set_source_rgba(ar, ag, ab, 1.0);
+    cr.move_to(tx, cy + 44.0);
+    let _ = cr.show_text(&active_sample.format(s.color_picker_format));
+
+    cr.select_font_face(
+        "monospace",
+        cairo::FontSlant::Normal,
+        cairo::FontWeight::Normal,
+    );
+    cr.set_font_size(10.0);
+    cr.set_source_rgba(0.85, 0.88, 0.95, 0.80);
+    cr.move_to(tx, cy + 62.0);
+    let _ = cr.show_text(&format!("xy: {}, {}", px, py));
+
+    cr.move_to(tx, cy + 77.0);
+    let extra = if active_sample.is_hdr {
+        format!("HDR {}", active_sample.format(ColorFormat::Float))
+    } else {
+        format!("RGB {}", active_sample.format(ColorFormat::Rgb))
+    };
+    let _ = cr.show_text(&extra);
+
+    cr.set_font_size(9.0);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.48);
+    cr.move_to(tx, cy + 93.0);
+    let _ = cr.show_text("Click:copy R:src Scroll:fmt");
+
+    cr.restore().ok();
 }
 
 fn start_zoom_animation(
@@ -139,6 +451,20 @@ fn start_zoom_animation(
     });
 }
 
+fn compute_fit_scale(vw: f64, vh: f64, iw: f64, ih: f64, mode: FitMode) -> f64 {
+    if iw <= 0.0 || ih <= 0.0 || vw <= 0.0 || vh <= 0.0 {
+        return 1.0;
+    }
+    match mode {
+        FitMode::Fit => {
+            let fit_scale = (vw / iw).min(vh / ih);
+            if iw <= vw && ih <= vh { 1.0 } else { fit_scale }
+        }
+        FitMode::Fill => (vw / iw).max(vh / ih),
+        FitMode::OneToOne => 1.0,
+    }
+}
+
 impl Viewport {
     pub fn new() -> Self {
         let area = DrawingArea::new();
@@ -149,12 +475,15 @@ impl Viewport {
         let state = Rc::new(RefCell::new(ViewportState {
             image: None,
             rendered_surface: None,
+            rendered_rgba: None,
+            mip_surface: None,
             rendered_width: 0,
             rendered_height: 0,
             edits: ImageEdits::default(),
             zoom: 1.0,
             display_zoom: 1.0,
             is_fit: true,
+            fit_mode: FitMode::Fit,
             pan_x: 0.0,
             pan_y: 0.0,
             drag_start_pan_x: 0.0,
@@ -164,11 +493,25 @@ impl Viewport {
             crop_rect: [0.1, 0.1, 0.8, 0.8],
             crop_active_handle: CropHandle::None,
             crop_drag_start_rect: [0.1, 0.1, 0.8, 0.8],
+            pixel_grid_enabled: true,
+            color_picker_active: false,
+            color_picker_pinned: false,
+            color_picker_format: ColorFormat::Hex,
+            color_picker_show_original: false,
+            pointer_x: 0.0,
+            pointer_y: 0.0,
+            pointer_inside: false,
+            auto_hide_cursor: true,
+            accent_rgb: (0.48, 0.64, 0.97),
+            cursor_hide_source: None,
         }));
 
         let on_zoom_changed = Rc::new(RefCell::new(None::<Box<dyn Fn(u32) + 'static>>));
         let on_crop_applied = Rc::new(RefCell::new(None::<Box<dyn Fn() + 'static>>));
         let on_drop_files = Rc::new(RefCell::new(None::<Box<dyn Fn(Vec<PathBuf>) + 'static>>));
+        let on_histogram = Rc::new(RefCell::new(None::<Box<dyn Fn(Histogram) + 'static>>));
+        let on_toast = Rc::new(RefCell::new(None::<Box<dyn Fn(&str) + 'static>>));
+        let on_context_menu = Rc::new(RefCell::new(None::<Box<dyn Fn(f64, f64) + 'static>>));
         let rendering = Rc::new(Cell::new(false));
         let zoom_animating = Rc::new(Cell::new(false));
 
@@ -185,9 +528,13 @@ impl Viewport {
                 {
                     return;
                 }
-                s.zoom = (width as f64 / s.rendered_width as f64)
-                    .min(height as f64 / s.rendered_height as f64)
-                    .min(1.0);
+                s.zoom = compute_fit_scale(
+                    width as f64,
+                    height as f64,
+                    s.rendered_width as f64,
+                    s.rendered_height as f64,
+                    s.fit_mode,
+                );
                 s.display_zoom = s.zoom;
                 (s.zoom * 100.0).round() as u32
             };
@@ -210,7 +557,7 @@ impl Viewport {
                         cairo::FontWeight::Normal,
                     );
                     cr.set_font_size(15.0);
-                    let text = "Open an image or drag & drop files here";
+                    let text = "Open an image, video, or drag & drop files here";
                     if let Ok(ext) = cr.text_extents(text) {
                         cr.move_to(
                             (width as f64 - ext.width()) / 2.0,
@@ -228,8 +575,7 @@ impl Viewport {
             let vh = height as f64;
 
             if s.is_fit {
-                let fit_scale = (vw / iw).min(vh / ih);
-                s.zoom = if iw <= vw && ih <= vh { 1.0 } else { fit_scale };
+                s.zoom = compute_fit_scale(vw, vh, iw, ih, s.fit_mode);
                 s.display_zoom = s.zoom;
                 s.pan_x = 0.0;
                 s.pan_y = 0.0;
@@ -247,18 +593,67 @@ impl Viewport {
             let _ = cr.fill();
             cr.restore().ok();
 
-            // Draw image with rounded corners matching sample_ui.jpeg
+            // Draw image with rounded corners and zoom-adaptive filtering:
+            // - Zoomed out (< 0.5x): area-averaged mip surface with Best filter for crispness
+            // - Normal (0.5x .. 2.0x): Bilinear
+            // - Zoomed in (>= 2.0x): Nearest-neighbor for sharp pixel inspection
             cr.save().ok();
             draw_rounded_rect(cr, origin_x, origin_y, dw, dh, 12.0);
             cr.clip();
             cr.translate(origin_x, origin_y);
-            cr.scale(s.display_zoom, s.display_zoom);
 
-            let pattern = cairo::SurfacePattern::create(&surface);
-            pattern.set_filter(cairo::Filter::Bilinear);
-            let _ = cr.set_source(&pattern);
+            if s.display_zoom < 0.5
+                && let Some((ref mip, mip_scale)) = s.mip_surface
+            {
+                let eff_zoom = s.display_zoom / mip_scale;
+                cr.scale(eff_zoom, eff_zoom);
+                let pattern = cairo::SurfacePattern::create(mip);
+                pattern.set_filter(cairo::Filter::Best);
+                let _ = cr.set_source(&pattern);
+            } else {
+                cr.scale(s.display_zoom, s.display_zoom);
+                let pattern = cairo::SurfacePattern::create(&surface);
+                let filter = if s.display_zoom >= 2.0 {
+                    cairo::Filter::Nearest
+                } else if s.display_zoom < 0.75 {
+                    cairo::Filter::Best
+                } else {
+                    cairo::Filter::Bilinear
+                };
+                pattern.set_filter(filter);
+                let _ = cr.set_source(&pattern);
+            }
             let _ = cr.paint();
             cr.restore().ok();
+
+            // Optional pixel grid fading smoothly from 8x to 24x zoom
+            if s.pixel_grid_enabled && s.display_zoom >= 8.0 && !s.crop_mode {
+                let t = ((s.display_zoom - 8.0) / 16.0).clamp(0.0, 1.0);
+                let alpha = 0.30 * t;
+                let step = s.display_zoom;
+                let start_px = ((-origin_x) / step).floor().max(0.0) as i64;
+                let end_px = ((vw - origin_x) / step).ceil().min(iw) as i64;
+                let start_py = ((-origin_y) / step).floor().max(0.0) as i64;
+                let end_py = ((vh - origin_y) / step).ceil().min(ih) as i64;
+
+                cr.save().ok();
+                draw_rounded_rect(cr, origin_x, origin_y, dw, dh, 12.0);
+                cr.clip();
+                cr.set_source_rgba(1.0, 1.0, 1.0, alpha);
+                cr.set_line_width(1.0);
+                for gx in start_px..=end_px {
+                    let x = (origin_x + gx as f64 * step).round() + 0.5;
+                    cr.move_to(x, origin_y.max(0.0));
+                    cr.line_to(x, (origin_y + dh).min(vh));
+                }
+                for gy in start_py..=end_py {
+                    let y = (origin_y + gy as f64 * step).round() + 0.5;
+                    cr.move_to(origin_x.max(0.0), y);
+                    cr.line_to((origin_x + dw).min(vw), y);
+                }
+                let _ = cr.stroke();
+                cr.restore().ok();
+            }
 
             // Subtle image border
             cr.save().ok();
@@ -268,7 +663,7 @@ impl Viewport {
             let _ = cr.stroke();
             cr.restore().ok();
 
-            // If Crop Mode is active, draw rule-of-thirds overlay
+            // Crop Mode overlay
             if s.crop_mode {
                 let [cx, cy, cw, ch] = s.crop_rect;
                 let crop_x = origin_x + cx * dw;
@@ -276,7 +671,6 @@ impl Viewport {
                 let crop_w = cw * dw;
                 let crop_h = ch * dh;
 
-                // Dimmed outer area
                 cr.save().ok();
                 cr.set_source_rgba(0.0, 0.0, 0.0, 0.55);
                 cr.rectangle(0.0, 0.0, vw, crop_y.max(0.0));
@@ -288,14 +682,12 @@ impl Viewport {
                 let _ = cr.fill();
                 cr.restore().ok();
 
-                // Crisp border
                 cr.save().ok();
                 cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
                 cr.set_line_width(1.5);
                 cr.rectangle(crop_x, crop_y, crop_w, crop_h);
                 let _ = cr.stroke();
 
-                // Rule-of-thirds dashed lines
                 cr.set_dash(&[4.0, 4.0], 0.0);
                 cr.set_source_rgba(1.0, 1.0, 1.0, 0.45);
                 cr.set_line_width(1.0);
@@ -311,7 +703,6 @@ impl Viewport {
                 cr.line_to(crop_x + crop_w, crop_y + 2.0 * crop_h / 3.0);
                 let _ = cr.stroke();
 
-                // Handles
                 let handle_sz = 8.0;
                 cr.set_dash(&[], 0.0);
                 cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
@@ -329,15 +720,75 @@ impl Viewport {
                 draw_handle(cr, crop_x + crop_w, crop_y);
                 draw_handle(cr, crop_x, crop_y + crop_h);
                 draw_handle(cr, crop_x + crop_w, crop_y + crop_h);
-
                 draw_handle(cr, crop_x + crop_w / 2.0, crop_y);
                 draw_handle(cr, crop_x + crop_w / 2.0, crop_y + crop_h);
                 draw_handle(cr, crop_x, crop_y + crop_h / 2.0);
                 draw_handle(cr, crop_x + crop_w, crop_y + crop_h / 2.0);
-
                 cr.restore().ok();
             }
+
+            // Color Picker Loupe HUD (Alt hold or pinned toggle)
+            if s.color_picker_active || s.color_picker_pinned {
+                draw_color_picker_hud(cr, &s, (vw, vh), (origin_x, origin_y, dw, dh));
+            }
         });
+
+        // Motion Controller (color picker tracking + auto-hide cursor)
+        let motion = EventControllerMotion::new();
+        let state_motion = state.clone();
+        let area_weak_motion = area.downgrade();
+        motion.connect_motion(move |_, x, y| {
+            let mut s = state_motion.borrow_mut();
+            s.pointer_x = x;
+            s.pointer_y = y;
+            s.pointer_inside = true;
+            let picker = s.color_picker_active || s.color_picker_pinned;
+            if let Some(src) = s.cursor_hide_source.take() {
+                src.remove();
+            }
+            if let Some(a) = area_weak_motion.upgrade() {
+                if picker {
+                    a.set_cursor_from_name(Some("crosshair"));
+                    a.queue_draw();
+                } else {
+                    a.set_cursor_from_name(None);
+                    if s.auto_hide_cursor && !s.crop_mode {
+                        let st_timer = state_motion.clone();
+                        let a_timer = a.downgrade();
+                        let src =
+                            glib::timeout_add_local_once(Duration::from_millis(2500), move || {
+                                let mut st = st_timer.borrow_mut();
+                                st.cursor_hide_source = None;
+                                if st.auto_hide_cursor
+                                    && st.pointer_inside
+                                    && !st.crop_mode
+                                    && !st.color_picker_active
+                                    && !st.color_picker_pinned
+                                    && let Some(area) = a_timer.upgrade()
+                                {
+                                    area.set_cursor_from_name(Some("none"));
+                                }
+                            });
+                        s.cursor_hide_source = Some(src);
+                    }
+                }
+            }
+        });
+        let state_leave = state.clone();
+        let area_weak_leave = area.downgrade();
+        motion.connect_leave(move |_| {
+            let mut s = state_leave.borrow_mut();
+            s.pointer_inside = false;
+            if let Some(src) = s.cursor_hide_source.take() {
+                src.remove();
+            }
+            drop(s);
+            if let Some(a) = area_weak_leave.upgrade() {
+                a.set_cursor_from_name(None);
+                a.queue_draw();
+            }
+        });
+        area.add_controller(motion);
 
         // 2. Drag Gesture
         let drag_gesture = GestureDrag::new();
@@ -346,21 +797,14 @@ impl Viewport {
 
         drag_gesture.connect_drag_begin(move |_, start_x, start_y| {
             let mut s = state_drag.borrow_mut();
+            if s.color_picker_active || s.color_picker_pinned {
+                return;
+            }
             if s.crop_mode {
-                let area_w = if let Some(a) = area_weak_drag.upgrade() {
-                    a.width() as f64
-                } else {
-                    0.0
-                };
-                let area_h = if let Some(a) = area_weak_drag.upgrade() {
-                    a.height() as f64
-                } else {
-                    0.0
-                };
-                let iw = s.rendered_width as f64;
-                let ih = s.rendered_height as f64;
-                let dw = iw * s.display_zoom;
-                let dh = ih * s.display_zoom;
+                let area_w = area_weak_drag.upgrade().map_or(0.0, |a| a.width() as f64);
+                let area_h = area_weak_drag.upgrade().map_or(0.0, |a| a.height() as f64);
+                let dw = s.rendered_width as f64 * s.display_zoom;
+                let dh = s.rendered_height as f64 * s.display_zoom;
                 let origin_x = (area_w - dw) / 2.0 + s.pan_x;
                 let origin_y = (area_h - dh) / 2.0 + s.pan_y;
 
@@ -428,11 +872,12 @@ impl Viewport {
         let area_weak_drag_update = area.downgrade();
         drag_gesture.connect_drag_update(move |_, offset_x, offset_y| {
             let mut s = state_drag_update.borrow_mut();
+            if s.color_picker_active || s.color_picker_pinned {
+                return;
+            }
             if s.crop_mode {
-                let iw = s.rendered_width as f64;
-                let ih = s.rendered_height as f64;
-                let dw = iw * s.display_zoom;
-                let dh = ih * s.display_zoom;
+                let dw = s.rendered_width as f64 * s.display_zoom;
+                let dh = s.rendered_height as f64 * s.display_zoom;
                 if dw <= 0.0 || dh <= 0.0 {
                     return;
                 }
@@ -450,10 +895,8 @@ impl Viewport {
 
                     match s.crop_active_handle {
                         CropHandle::Inside => {
-                            let nx = (ox + ndx).clamp(0.0, 1.0 - ow);
-                            let ny = (oy + ndy).clamp(0.0, 1.0 - oh);
-                            s.crop_rect[0] = nx;
-                            s.crop_rect[1] = ny;
+                            s.crop_rect[0] = (ox + ndx).clamp(0.0, 1.0 - ow);
+                            s.crop_rect[1] = (oy + ndy).clamp(0.0, 1.0 - oh);
                         }
                         CropHandle::BottomRight => {
                             let mut nw = (ow + ndx).clamp(min_w, 1.0 - ox);
@@ -546,10 +989,8 @@ impl Viewport {
                 } else {
                     match s.crop_active_handle {
                         CropHandle::Inside => {
-                            let nx = (ox + ndx).clamp(0.0, 1.0 - ow);
-                            let ny = (oy + ndy).clamp(0.0, 1.0 - oh);
-                            s.crop_rect[0] = nx;
-                            s.crop_rect[1] = ny;
+                            s.crop_rect[0] = (ox + ndx).clamp(0.0, 1.0 - ow);
+                            s.crop_rect[1] = (oy + ndy).clamp(0.0, 1.0 - oh);
                         }
                         CropHandle::TopLeft => {
                             let nx = (ox + ndx).clamp(0.0, ox + ow - min_w);
@@ -574,10 +1015,8 @@ impl Viewport {
                             s.crop_rect[3] = nh;
                         }
                         CropHandle::BottomRight => {
-                            let nw = (ow + ndx).clamp(min_w, 1.0 - ox);
-                            let nh = (oh + ndy).clamp(min_h, 1.0 - oy);
-                            s.crop_rect[2] = nw;
-                            s.crop_rect[3] = nh;
+                            s.crop_rect[2] = (ow + ndx).clamp(min_w, 1.0 - ox);
+                            s.crop_rect[3] = (oh + ndy).clamp(min_h, 1.0 - oy);
                         }
                         CropHandle::Top => {
                             let ny = (oy + ndy).clamp(0.0, oy + oh - min_h);
@@ -585,8 +1024,7 @@ impl Viewport {
                             s.crop_rect[3] = (oy + oh) - ny;
                         }
                         CropHandle::Bottom => {
-                            let nh = (oh + ndy).clamp(min_h, 1.0 - oy);
-                            s.crop_rect[3] = nh;
+                            s.crop_rect[3] = (oh + ndy).clamp(min_h, 1.0 - oy);
                         }
                         CropHandle::Left => {
                             let nx = (ox + ndx).clamp(0.0, ox + ow - min_w);
@@ -594,8 +1032,7 @@ impl Viewport {
                             s.crop_rect[2] = (ox + ow) - nx;
                         }
                         CropHandle::Right => {
-                            let nw = (ow + ndx).clamp(min_w, 1.0 - ox);
-                            s.crop_rect[2] = nw;
+                            s.crop_rect[2] = (ow + ndx).clamp(min_w, 1.0 - ox);
                         }
                         CropHandle::None => {}
                     }
@@ -612,16 +1049,57 @@ impl Viewport {
         });
         area.add_controller(drag_gesture);
 
-        // 3. Double-click Gesture
+        // 3. Primary click (Color Picker Copy OR Double-click Fit/100% / Apply Crop)
         let click_gesture = GestureClick::new();
+        click_gesture.set_button(gdk4::BUTTON_PRIMARY);
         let state_click = state.clone();
         let area_weak_click = area.downgrade();
         let zoom_cb_click = on_zoom_changed.clone();
         let crop_cb_click = on_crop_applied.clone();
         let drop_cb_click = on_drop_files.clone();
+        let hist_cb_click = on_histogram.clone();
+        let toast_cb_click = on_toast.clone();
+        let ctx_cb_click = on_context_menu.clone();
         let rendering_click = rendering.clone();
         let zoom_animating_click = zoom_animating.clone();
-        click_gesture.connect_pressed(move |_, n_press, _, _| {
+        click_gesture.connect_pressed(move |_, n_press, x, y| {
+            let copied_text = {
+                let s = state_click.borrow();
+                if s.color_picker_active || s.color_picker_pinned {
+                    let vw = area_weak_click.upgrade().map_or(0.0, |a| a.width() as f64);
+                    let vh = area_weak_click.upgrade().map_or(0.0, |a| a.height() as f64);
+                    let dw = s.rendered_width as f64 * s.display_zoom;
+                    let dh = s.rendered_height as f64 * s.display_zoom;
+                    let ox = (vw - dw) / 2.0 + s.pan_x;
+                    let oy = (vh - dh) / 2.0 + s.pan_y;
+                    let px = ((x - ox) / s.display_zoom).floor() as i32;
+                    let py = ((y - oy) / s.display_zoom).floor() as i32;
+                    if px >= 0 && py >= 0 {
+                        sample_pixel_pair(&s, px as u32, py as u32).map(|(orig, ed)| {
+                            let sample = if s.color_picker_show_original {
+                                orig
+                            } else {
+                                ed
+                            };
+                            sample.format(s.color_picker_format)
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(text) = copied_text {
+                if let Some(display) = gdk4::Display::default() {
+                    display.clipboard().set_text(&text);
+                }
+                if let Some(ref cb) = *toast_cb_click.borrow() {
+                    cb(&format!("Copied {}", text));
+                }
+                return;
+            }
+
             if n_press == 2 {
                 let is_crop = state_click.borrow().crop_mode;
                 if is_crop {
@@ -632,6 +1110,9 @@ impl Viewport {
                             on_zoom_changed: zoom_cb_click.clone(),
                             on_crop_applied: crop_cb_click.clone(),
                             on_drop_files: drop_cb_click.clone(),
+                            on_histogram: hist_cb_click.clone(),
+                            on_toast: toast_cb_click.clone(),
+                            on_context_menu: ctx_cb_click.clone(),
                             rendering: rendering_click.clone(),
                             zoom_animating: zoom_animating_click.clone(),
                         };
@@ -647,10 +1128,15 @@ impl Viewport {
                             s.pan_y = 0.0;
                         } else {
                             s.is_fit = true;
+                            s.fit_mode = FitMode::Fit;
                             if let Some(a) = area_weak_click.upgrade() {
-                                s.zoom = (a.width() as f64 / s.rendered_width.max(1) as f64)
-                                    .min(a.height() as f64 / s.rendered_height.max(1) as f64)
-                                    .min(1.0);
+                                s.zoom = compute_fit_scale(
+                                    a.width() as f64,
+                                    a.height() as f64,
+                                    s.rendered_width as f64,
+                                    s.rendered_height as f64,
+                                    FitMode::Fit,
+                                );
                             }
                         }
                         (s.zoom * 100.0).round() as u32
@@ -667,21 +1153,61 @@ impl Viewport {
         });
         area.add_controller(click_gesture);
 
-        // 4. Scroll / Zoom controller
+        // 3b. Right-click (Color picker src toggle OR Context Menu)
+        let rclick = GestureClick::new();
+        rclick.set_button(gdk4::BUTTON_SECONDARY);
+        let state_rc = state.clone();
+        let area_weak_rc = area.downgrade();
+        let ctx_cb = on_context_menu.clone();
+        rclick.connect_pressed(move |_, _, x, y| {
+            let is_picker = {
+                let mut s = state_rc.borrow_mut();
+                if s.color_picker_active || s.color_picker_pinned {
+                    s.color_picker_show_original = !s.color_picker_show_original;
+                    true
+                } else {
+                    false
+                }
+            };
+            if is_picker {
+                if let Some(a) = area_weak_rc.upgrade() {
+                    a.queue_draw();
+                }
+            } else if let Some(ref cb) = *ctx_cb.borrow() {
+                cb(x, y);
+            }
+        });
+        area.add_controller(rclick);
+
+        // 4. Scroll / Zoom controller (or cycle color picker format)
         let scroll_controller = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
         let state_scroll = state.clone();
         let area_weak_scroll = area.downgrade();
         let zoom_cb_scroll = on_zoom_changed.clone();
         let zoom_animating_scroll = zoom_animating.clone();
         scroll_controller.connect_scroll(move |_, _, dy| {
-            if state_scroll.borrow().crop_mode || dy == 0.0 {
+            if dy == 0.0 {
                 return glib::Propagation::Proceed;
+            }
+            {
+                let mut s = state_scroll.borrow_mut();
+                if s.color_picker_active || s.color_picker_pinned {
+                    s.color_picker_format = s.color_picker_format.next();
+                    drop(s);
+                    if let Some(a) = area_weak_scroll.upgrade() {
+                        a.queue_draw();
+                    }
+                    return glib::Propagation::Stop;
+                }
+                if s.crop_mode {
+                    return glib::Propagation::Proceed;
+                }
             }
 
             let zoom_pct = {
                 let mut s = state_scroll.borrow_mut();
                 let factor = 1.15f64.powf(-dy.clamp(-4.0, 4.0));
-                let new_zoom = (s.zoom * factor).clamp(0.05, 50.0);
+                let new_zoom = (s.zoom * factor).clamp(0.05, 64.0);
                 s.zoom = new_zoom;
                 s.is_fit = false;
                 (s.zoom * 100.0).round() as u32
@@ -727,6 +1253,9 @@ impl Viewport {
             on_zoom_changed,
             on_crop_applied,
             on_drop_files,
+            on_histogram,
+            on_toast,
+            on_context_menu,
             rendering,
             zoom_animating,
         }
@@ -736,39 +1265,170 @@ impl Viewport {
         &self.area
     }
 
-    pub fn set_image(&self, img: Arc<DecodedImage>) {
+    pub fn set_accent_color(&self, rgb: (f64, f64, f64)) {
+        self.state.borrow_mut().accent_rgb = rgb;
+        self.area.queue_draw();
+    }
+
+    pub fn set_pixel_grid_enabled(&self, enabled: bool) {
+        self.state.borrow_mut().pixel_grid_enabled = enabled;
+        self.area.queue_draw();
+    }
+
+    pub fn is_pixel_grid_enabled(&self) -> bool {
+        self.state.borrow().pixel_grid_enabled
+    }
+
+    pub fn set_color_picker_active(&self, active: bool) {
         let mut s = self.state.borrow_mut();
+        s.color_picker_active = active;
+        let show = active || s.color_picker_pinned;
+        drop(s);
+        self.area
+            .set_cursor_from_name(if show { Some("crosshair") } else { None });
+        self.area.queue_draw();
+    }
+
+    pub fn toggle_color_picker_pinned(&self) -> bool {
+        let mut s = self.state.borrow_mut();
+        s.color_picker_pinned = !s.color_picker_pinned;
+        let show = s.color_picker_pinned || s.color_picker_active;
+        drop(s);
+        self.area
+            .set_cursor_from_name(if show { Some("crosshair") } else { None });
+        self.area.queue_draw();
+        show
+    }
+
+    pub fn set_auto_hide_cursor(&self, enabled: bool) {
+        self.state.borrow_mut().auto_hide_cursor = enabled;
+        if !enabled {
+            self.area.set_cursor_from_name(None);
+        }
+    }
+
+    pub fn set_image(&self, img: Arc<DecodedImage>) {
+        let rgba = Arc::new(img.image.to_rgba8());
+        let hist = Histogram::from_rgba(&rgba);
+        let mip = build_area_mip_surface(&rgba);
         let surface =
             crate::image_loader::cairo_data_to_surface(&img.cairo_data, img.width, img.height).ok();
 
-        s.image = Some(img.clone());
-        s.edits = ImageEdits::default();
-        s.crop_mode = false;
-        s.crop_rect = [0.1, 0.1, 0.8, 0.8];
-        s.rendered_width = img.width;
-        s.rendered_height = img.height;
-        s.rendered_surface = surface;
-        s.is_fit = true;
-        s.pan_x = 0.0;
-        s.pan_y = 0.0;
-        s.zoom = self.fit_scale(img.width, img.height);
-        s.display_zoom = s.zoom;
-        let zoom_pct = (s.zoom * 100.0).round() as u32;
-        drop(s);
+        let zoom_pct = {
+            let mut s = self.state.borrow_mut();
+            s.image = Some(img.clone());
+            s.edits = ImageEdits::default();
+            s.crop_mode = false;
+            s.crop_rect = [0.1, 0.1, 0.8, 0.8];
+            s.rendered_width = img.width;
+            s.rendered_height = img.height;
+            s.rendered_surface = surface;
+            s.rendered_rgba = Some(rgba);
+            s.mip_surface = mip;
+            s.is_fit = true;
+            s.fit_mode = FitMode::Fit;
+            s.pan_x = 0.0;
+            s.pan_y = 0.0;
+            s.zoom = self.fit_scale(img.width, img.height, FitMode::Fit);
+            s.display_zoom = s.zoom;
+            (s.zoom * 100.0).round() as u32
+        };
 
         if let Some(ref cb) = *self.on_zoom_changed.borrow() {
             cb(zoom_pct);
         }
+        if let Some(ref cb) = *self.on_histogram.borrow() {
+            cb(hist);
+        }
         self.area.queue_draw();
     }
 
-    /// Instantly displays a thumbnail preview while the full-resolution image decodes in the background.
+    /// Replaces the displayed image pixels directly for animated images & video
+    /// playback without resetting zoom, pan, edits, or crop state.
+    pub fn set_frame_rgba(&self, rgba: Arc<image::RgbaImage>) {
+        let w = rgba.width();
+        let h = rgba.height();
+        let edits = self.state.borrow().edits.clone();
+        let display = if edits.has_any_edits() {
+            let dyn_img = image::DynamicImage::ImageRgba8((*rgba).clone());
+            Arc::new(crate::image_ops::apply_all_edits(&dyn_img, &edits).into_rgba8())
+        } else {
+            rgba
+        };
+        let dw = display.width();
+        let dh = display.height();
+        if let Ok(surf) = rgba_to_cairo_surface(&display) {
+            let mut s = self.state.borrow_mut();
+            s.rendered_width = dw;
+            s.rendered_height = dh;
+            s.rendered_surface = Some(surf);
+            s.rendered_rgba = Some(display);
+            s.mip_surface = None;
+            if s.is_fit && (dw != w || dh != h || s.zoom <= 0.0) {
+                s.zoom = compute_fit_scale(
+                    self.area.width() as f64,
+                    self.area.height() as f64,
+                    dw as f64,
+                    dh as f64,
+                    s.fit_mode,
+                );
+                s.display_zoom = s.zoom;
+            }
+            drop(s);
+            self.area.queue_draw();
+        }
+    }
+
+    /// Gets the currently rendered RGBA image (for copying image or exporting frame).
+    pub fn get_rendered_rgba(&self) -> Option<Arc<image::RgbaImage>> {
+        self.state.borrow().rendered_rgba.clone()
+    }
+
+    /// Silently updates the active `DecodedImage` (e.g., when switching DDS mip/face/layer)
+    /// while preserving fit mode.
+    pub fn replace_subresource(&self, img: Arc<DecodedImage>) {
+        let edits = self.get_edits();
+        let rgba = Arc::new(img.image.to_rgba8());
+        let mip = build_area_mip_surface(&rgba);
+        let hist = Histogram::from_rgba(&rgba);
+        let surface =
+            crate::image_loader::cairo_data_to_surface(&img.cairo_data, img.width, img.height).ok();
+        let zoom_pct = {
+            let mut s = self.state.borrow_mut();
+            s.image = Some(img.clone());
+            s.rendered_width = img.width;
+            s.rendered_height = img.height;
+            s.rendered_surface = surface;
+            s.rendered_rgba = Some(rgba);
+            s.mip_surface = mip;
+            if s.is_fit {
+                s.zoom = self.fit_scale(img.width, img.height, s.fit_mode);
+                s.display_zoom = s.zoom;
+            }
+            (s.zoom * 100.0).round() as u32
+        };
+        if edits.has_any_edits() {
+            self.re_render_edits();
+        } else {
+            if let Some(ref cb) = *self.on_zoom_changed.borrow() {
+                cb(zoom_pct);
+            }
+            if let Some(ref cb) = *self.on_histogram.borrow() {
+                cb(hist);
+            }
+            self.area.queue_draw();
+        }
+    }
+
+    /// Instantly displays a thumbnail preview while the full-resolution image decodes.
     pub fn set_thumbnail_preview(&self, thumb: &crate::image_loader::DecodedThumbnail) {
         if let Ok(surf) = rgba_to_cairo_surface(&thumb.rgba) {
             let mut s = self.state.borrow_mut();
             s.rendered_width = thumb.width;
             s.rendered_height = thumb.height;
             s.rendered_surface = Some(surf);
+            s.rendered_rgba = Some(thumb.rgba.clone());
+            s.mip_surface = None;
             s.is_fit = true;
             s.pan_x = 0.0;
             s.pan_y = 0.0;
@@ -793,17 +1453,19 @@ impl Viewport {
         let image = loaded.clone();
         let job_edits = edits.clone();
         crate::image_loader::run_background(move || {
-            let processed = apply_all_edits(&image.image, &job_edits);
+            let processed =
+                apply_all_edits_with_hdr(&image.image, image.hdr.as_deref(), &job_edits);
             let width = processed.width();
             let height = processed.height();
-            let rgba = processed.into_rgba8();
+            let rgba = Arc::new(processed.into_rgba8());
+            let hist = Histogram::from_rgba(&rgba);
             let data = crate::image_loader::rgba_to_argb32_bytes(&rgba);
-            let _ = sender.send((data, width, height));
+            let _ = sender.send((data, rgba, hist, width, height));
         });
         let viewport = self.clone();
-        glib::timeout_add_local(std::time::Duration::from_millis(8), move || {
+        glib::timeout_add_local(Duration::from_millis(8), move || {
             match receiver.try_recv() {
-                Ok((data, width, height)) => {
+                Ok((data, rgba, hist, width, height)) => {
                     viewport.rendering.set(false);
                     let is_current = viewport
                         .state
@@ -815,18 +1477,23 @@ impl Viewport {
                         if let Ok(surface) =
                             crate::image_loader::cairo_owned_data_to_surface(data, width, height)
                         {
+                            let mip = build_area_mip_surface(&rgba);
                             let mut s = viewport.state.borrow_mut();
                             s.rendered_width = width;
                             s.rendered_height = height;
                             s.rendered_surface = Some(surface);
+                            s.rendered_rgba = Some(rgba);
+                            s.mip_surface = mip;
                             if s.is_fit {
-                                s.zoom = viewport.fit_scale(width, height);
+                                s.zoom = viewport.fit_scale(width, height, s.fit_mode);
                             }
                         }
                         viewport.zoom_changed();
+                        if let Some(ref cb) = *viewport.on_histogram.borrow() {
+                            cb(hist);
+                        }
                         viewport.area.queue_draw();
                     } else if viewport.get_edits().has_any_edits() || is_current {
-                        // One job at a time, with only the latest slider values queued.
                         viewport.re_render_edits();
                     }
                     glib::ControlFlow::Break
@@ -843,7 +1510,7 @@ impl Viewport {
     pub fn zoom_in(&self) {
         let zoom_pct = {
             let mut s = self.state.borrow_mut();
-            s.zoom = (s.zoom * 1.25).min(50.0);
+            s.zoom = (s.zoom * 1.25).min(64.0);
             s.is_fit = false;
             (s.zoom * 100.0).round() as u32
         };
@@ -873,6 +1540,7 @@ impl Viewport {
             let mut s = self.state.borrow_mut();
             s.zoom = 1.0;
             s.is_fit = false;
+            s.fit_mode = FitMode::OneToOne;
             s.pan_x = 0.0;
             s.pan_y = 0.0;
         }
@@ -887,9 +1555,27 @@ impl Viewport {
         let zoom_pct = {
             let mut s = self.state.borrow_mut();
             s.is_fit = true;
+            s.fit_mode = FitMode::Fit;
             s.pan_x = 0.0;
             s.pan_y = 0.0;
-            s.zoom = self.fit_scale(s.rendered_width, s.rendered_height);
+            s.zoom = self.fit_scale(s.rendered_width, s.rendered_height, FitMode::Fit);
+            s.display_zoom = s.zoom;
+            (s.zoom * 100.0).round() as u32
+        };
+        if let Some(ref cb) = *self.on_zoom_changed.borrow() {
+            cb(zoom_pct);
+        }
+        self.area.queue_draw();
+    }
+
+    pub fn zoom_fill(&self) {
+        let zoom_pct = {
+            let mut s = self.state.borrow_mut();
+            s.is_fit = true;
+            s.fit_mode = FitMode::Fill;
+            s.pan_x = 0.0;
+            s.pan_y = 0.0;
+            s.zoom = self.fit_scale(s.rendered_width, s.rendered_height, FitMode::Fill);
             s.display_zoom = s.zoom;
             (s.zoom * 100.0).round() as u32
         };
@@ -904,34 +1590,22 @@ impl Viewport {
     }
 
     pub fn rotate_cw(&self) {
-        {
-            let mut s = self.state.borrow_mut();
-            s.edits.rotate_cw();
-        }
+        self.state.borrow_mut().edits.rotate_cw();
         self.re_render_edits();
     }
 
     pub fn rotate_ccw(&self) {
-        {
-            let mut s = self.state.borrow_mut();
-            s.edits.rotate_ccw();
-        }
+        self.state.borrow_mut().edits.rotate_ccw();
         self.re_render_edits();
     }
 
     pub fn flip_h(&self) {
-        {
-            let mut s = self.state.borrow_mut();
-            s.edits.toggle_flip_h();
-        }
+        self.state.borrow_mut().edits.toggle_flip_h();
         self.re_render_edits();
     }
 
     pub fn flip_v(&self) {
-        {
-            let mut s = self.state.borrow_mut();
-            s.edits.toggle_flip_v();
-        }
+        self.state.borrow_mut().edits.toggle_flip_v();
         self.re_render_edits();
     }
 
@@ -1000,10 +1674,7 @@ impl Viewport {
     }
 
     pub fn cancel_crop(&self) {
-        {
-            let mut s = self.state.borrow_mut();
-            s.crop_mode = false;
-        }
+        self.state.borrow_mut().crop_mode = false;
         self.area.queue_draw();
     }
 
@@ -1011,13 +1682,18 @@ impl Viewport {
         self.state.borrow().crop_mode
     }
 
-    pub fn update_adjustments(&self, exposure: f64, contrast: f64, saturation: f64, warmth: f64) {
+    pub fn update_edits_adjustments(&self, edits_update: &ImageEdits) {
         {
             let mut s = self.state.borrow_mut();
-            s.edits.exposure = exposure;
-            s.edits.contrast = contrast;
-            s.edits.saturation = saturation;
-            s.edits.warmth = warmth;
+            s.edits.exposure = edits_update.exposure;
+            s.edits.contrast = edits_update.contrast;
+            s.edits.saturation = edits_update.saturation;
+            s.edits.warmth = edits_update.warmth;
+            s.edits.hue = edits_update.hue;
+            s.edits.gamma = edits_update.gamma;
+            s.edits.black_point = edits_update.black_point;
+            s.edits.midtones = edits_update.midtones;
+            s.edits.white_point = edits_update.white_point;
         }
         self.re_render_edits();
     }
@@ -1030,27 +1706,28 @@ impl Viewport {
         self.state.borrow().image.clone()
     }
 
-    /// Clear edit ownership immediately when navigation starts. A thumbnail must
-    /// never expose the previous image as the new image's editable original.
     pub fn begin_loading(&self) {
         let mut s = self.state.borrow_mut();
         s.image = None;
         s.edits = ImageEdits::default();
         s.crop_mode = false;
         s.rendered_surface = None;
+        s.rendered_rgba = None;
+        s.mip_surface = None;
         s.rendered_width = 0;
         s.rendered_height = 0;
         drop(s);
         self.area.queue_draw();
     }
 
-    fn fit_scale(&self, width: u32, height: u32) -> f64 {
-        if width == 0 || height == 0 || self.area.width() <= 0 || self.area.height() <= 0 {
-            return 1.0;
-        }
-        (self.area.width() as f64 / width as f64)
-            .min(self.area.height() as f64 / height as f64)
-            .min(1.0)
+    fn fit_scale(&self, width: u32, height: u32, mode: FitMode) -> f64 {
+        compute_fit_scale(
+            self.area.width() as f64,
+            self.area.height() as f64,
+            width as f64,
+            height as f64,
+            mode,
+        )
     }
 
     fn zoom_changed(&self) {
@@ -1070,6 +1747,18 @@ impl Viewport {
     pub fn connect_crop_applied<F: Fn() + 'static>(&self, callback: F) {
         *self.on_crop_applied.borrow_mut() = Some(Box::new(callback));
     }
+
+    pub fn connect_histogram<F: Fn(Histogram) + 'static>(&self, callback: F) {
+        *self.on_histogram.borrow_mut() = Some(Box::new(callback));
+    }
+
+    pub fn connect_toast<F: Fn(&str) + 'static>(&self, callback: F) {
+        *self.on_toast.borrow_mut() = Some(Box::new(callback));
+    }
+
+    pub fn connect_context_menu<F: Fn(f64, f64) + 'static>(&self, callback: F) {
+        *self.on_context_menu.borrow_mut() = Some(Box::new(callback));
+    }
 }
 
 #[cfg(test)]
@@ -1081,5 +1770,14 @@ mod tests {
         assert_eq!(CropRatio::Freeform.ratio(), None);
         assert!((CropRatio::Square.ratio().unwrap() - 1.0).abs() < 1e-6);
         assert!((CropRatio::SixteenNine.ratio().unwrap() - (16.0 / 9.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_fit_modes() {
+        assert!((compute_fit_scale(800.0, 600.0, 1600.0, 600.0, FitMode::Fit) - 0.5).abs() < 1e-6);
+        assert!((compute_fit_scale(800.0, 600.0, 1600.0, 600.0, FitMode::Fill) - 1.0).abs() < 1e-6);
+        assert!(
+            (compute_fit_scale(800.0, 600.0, 200.0, 100.0, FitMode::OneToOne) - 1.0).abs() < 1e-6
+        );
     }
 }

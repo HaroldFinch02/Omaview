@@ -799,20 +799,50 @@ impl HomeScreen {
         area.add_controller(motion_ctrl);
 
         let is_raw = crate::raw_loader::is_raw_image(img_path);
-        let image_widget: gtk4::Widget = if is_raw {
-            let overlay = Overlay::new();
-            overlay.set_child(Some(&area));
-
+        let special_badge: Option<(String, bool)> = if is_raw {
             let companion = crate::raw_loader::find_companion_jpeg(img_path);
-            let badge_text = if companion.is_some() {
-                "RAW+JPG".to_string()
+            let badge_text = if let Some(ref comp) = companion {
+                let is_heif = comp.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("hif")
+                        || e.eq_ignore_ascii_case("heic")
+                        || e.eq_ignore_ascii_case("heif")
+                });
+                if is_heif {
+                    "RAW+HEIF".to_string()
+                } else {
+                    "RAW+JPG".to_string()
+                }
             } else {
                 crate::raw_loader::raw_format_badge(img_path).to_string()
             };
+            Some((badge_text, companion.is_some()))
+        } else if crate::media_loader::is_video_file(img_path) {
+            Some(("VIDEO".to_string(), false))
+        } else if let Some(ext) = img_path.extension().and_then(|e| e.to_str()) {
+            match ext.to_ascii_lowercase().as_str() {
+                "exr" => Some(("EXR".to_string(), false)),
+                "hdr" | "rgbe" => Some(("HDR".to_string(), false)),
+                "pfm" => Some(("PFM".to_string(), false)),
+                "dds" => Some(("DDS".to_string(), false)),
+                "psd" | "psb" => Some(("PSD".to_string(), false)),
+                "jxl" => Some(("JXL".to_string(), false)),
+                "bng" => Some(("BNG".to_string(), false)),
+                "qoi" => Some(("QOI".to_string(), false)),
+                "gif" => Some(("GIF".to_string(), false)),
+                "apng" => Some(("APNG".to_string(), false)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let image_widget: gtk4::Widget = if let Some((badge_text, is_companion)) = special_badge {
+            let overlay = Overlay::new();
+            overlay.set_child(Some(&area));
 
             let badge = Label::new(Some(&badge_text));
             badge.add_css_class("raw-badge");
-            if companion.is_some() {
+            if is_companion {
                 badge.add_css_class("raw-badge-companion");
             }
             badge.set_can_target(false);

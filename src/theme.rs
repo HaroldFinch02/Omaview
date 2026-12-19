@@ -243,16 +243,33 @@ scrolledwindow > viewport {{
   background: rgba(255, 255, 255, 0.10);
 }}
 
-.adjustments-panel {{
-  background-color: rgba({dbr_255}, {dbg_255}, {dbb_255}, 0.82);
-  background-image: linear-gradient(135deg, rgba(255, 255, 255, 0.18) 0%, rgba(255, 255, 255, 0.02) 100%);
+popover.adjustments-panel,
+popover.exif-popover,
+popover.raw-chooser-popover,
+popover.context-menu-popover {{
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+}}
+
+popover.adjustments-panel > arrow,
+popover.exif-popover > arrow,
+popover.raw-chooser-popover > arrow,
+popover.context-menu-popover > arrow {{
+  background-color: rgba({dbr_255}, {dbg_255}, {dbb_255}, 0.88);
+  border-color: rgba(255, 255, 255, 0.24);
+}}
+
+popover.adjustments-panel > contents {{
+  background-color: rgba({dbr_255}, {dbg_255}, {dbb_255}, 0.88);
+  background-image: linear-gradient(135deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.02) 100%);
   backdrop-filter: blur(18px);
-  border: 1px solid rgba(255, 255, 255, 0.28);
-  border-radius: 18px;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65),
-              inset 0 1px 0 rgba(255, 255, 255, 0.60),
-              inset 0 -1px 0 rgba(255, 255, 255, 0.12);
-  padding: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 16px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.60),
+              inset 0 1px 0 rgba(255, 255, 255, 0.40);
+  padding: 12px 14px;
   color: var(--fg);
 }}
 
@@ -260,28 +277,26 @@ scrolledwindow > viewport {{
   background-color: var(--accent);
 }}
 
-.exif-popover {{
-  background-color: rgba({dbr_255}, {dbg_255}, {dbb_255}, 0.82);
-  background-image: linear-gradient(135deg, rgba(255, 255, 255, 0.18) 0%, rgba(255, 255, 255, 0.02) 100%);
+popover.exif-popover > contents {{
+  background-color: rgba({dbr_255}, {dbg_255}, {dbb_255}, 0.88);
+  background-image: linear-gradient(135deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.02) 100%);
   backdrop-filter: blur(18px);
-  border: 1px solid rgba(255, 255, 255, 0.28);
-  border-radius: 18px;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65),
-              inset 0 1px 0 rgba(255, 255, 255, 0.60),
-              inset 0 -1px 0 rgba(255, 255, 255, 0.12);
-  padding: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 16px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.60),
+              inset 0 1px 0 rgba(255, 255, 255, 0.40);
+  padding: 12px 14px;
   color: var(--fg);
 }}
 
-.raw-chooser-popover {{
-  background-color: rgba({dbr_255}, {dbg_255}, {dbb_255}, 0.88);
-  background-image: linear-gradient(135deg, rgba(255, 255, 255, 0.18) 0%, rgba(255, 255, 255, 0.02) 100%);
+popover.raw-chooser-popover > contents {{
+  background-color: rgba({dbr_255}, {dbg_255}, {dbb_255}, 0.90);
+  background-image: linear-gradient(135deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.02) 100%);
   backdrop-filter: blur(20px);
-  border: 1px solid rgba(255, 255, 255, 0.28);
-  border-radius: 18px;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65),
-              inset 0 1px 0 rgba(255, 255, 255, 0.60),
-              inset 0 -1px 0 rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 16px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.60),
+              inset 0 1px 0 rgba(255, 255, 255, 0.40);
   padding: 10px;
   color: var(--fg);
 }}
@@ -724,6 +739,132 @@ window.dialog button.destructive-action:hover,
   background-color: rgba({rr_255}, {rg_255}, {rb_255}, 0.85);
   color: #ffffff;
   opacity: 1.0;
+}}
+
+/* Media playback / scrubbing / trim & DDS inspector floating glass pills */
+.media-pill {{
+  background-color: rgba({dbr_255}, {dbg_255}, {dbb_255}, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 9999px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+  padding: 4px 10px;
+}}
+
+.media-pill-btn {{
+  min-width: 28px;
+  min-height: 28px;
+  padding: 4px;
+  border-radius: 9999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: rgba(240, 243, 250, 0.88);
+  transition: all 120ms ease;
+}}
+
+.media-pill-btn:hover {{
+  background-color: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}}
+
+.media-pill-btn.active-highlight {{
+  color: var(--accent);
+  border-color: var(--accent);
+  background: rgba({ar_255}, {ag_255}, {ab_255}, 0.14);
+}}
+
+.media-pill-text-btn {{
+  min-height: 26px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: rgba(240, 243, 250, 0.90);
+}}
+
+.media-pill-text-btn:hover {{
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}}
+
+.media-scrub-scale highlight {{
+  background-color: var(--accent);
+}}
+
+.media-time-label {{
+  font-family: monospace;
+  font-size: 11px;
+  color: rgba(240, 243, 250, 0.85);
+  margin: 0 4px;
+}}
+
+.dds-format-badge {{
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  background-color: rgba({ar_255}, {ag_255}, {ab_255}, 0.24);
+  border: 1px solid var(--accent);
+  color: #ffffff;
+}}
+
+.dds-face-btn {{
+  min-width: 28px;
+  min-height: 18px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  font-family: monospace;
+  font-size: 9px;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: rgba(255, 255, 255, 0.85);
+}}
+
+.dds-face-btn.active-highlight {{
+  background-color: var(--accent);
+  color: {dark_bg};
+  border-color: var(--accent);
+}}
+
+.histogram-canvas {{
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}}
+
+popover.context-menu-popover > contents {{
+  background-color: rgba({dbr_255}, {dbg_255}, {dbb_255}, 0.90);
+  backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 14px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.60);
+  padding: 6px;
+  color: var(--fg);
+}}
+
+/* Lift toasts above floating bottom toolbar and media/DDS pills */
+toastoverlay toast {{
+  margin-bottom: 118px;
+}}
+
+.context-menu-btn {{
+  border-radius: 8px;
+  padding: 6px 12px;
+  background: transparent;
+  border: none;
+  color: rgba(240, 243, 250, 0.92);
+  font-size: 12.5px;
+}}
+
+.context-menu-btn:hover {{
+  background-color: rgba({ar_255}, {ag_255}, {ab_255}, 0.22);
+  color: #ffffff;
+}}
+
+.context-menu-btn.danger:hover {{
+  background-color: rgba({rr_255}, {rg_255}, {rb_255}, 0.25);
+  color: #ffffff;
 }}
 "#,
         accent = accent,

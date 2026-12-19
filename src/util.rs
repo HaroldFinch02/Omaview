@@ -5,7 +5,8 @@ use gio::prelude::FileExt;
 use std::path::{Path, PathBuf};
 
 const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "jpe", "jfif", "webp", "gif", "bmp", "tiff", "tif", "ico",
+    "png", "jpg", "jpeg", "jpe", "jfif", "webp", "gif", "bmp", "tiff", "tif", "ico", "heic",
+    "heif", "hif", "heics", "heifs", "avif", "avifs",
 ];
 
 pub fn is_supported_image(path: &Path) -> bool {
@@ -13,10 +14,20 @@ pub fn is_supported_image(path: &Path) -> bool {
         && let Some(ext_str) = ext.to_str()
     {
         let lower = ext_str.to_ascii_lowercase();
-        return SUPPORTED_EXTENSIONS.contains(&lower.as_str())
-            || RAW_EXTENSIONS.contains(&lower.as_str());
+        let s = lower.as_str();
+        return SUPPORTED_EXTENSIONS.contains(&s)
+            || RAW_EXTENSIONS.contains(&s)
+            || crate::media_loader::JXL_EXTENSIONS.contains(&s)
+            || crate::media_loader::PSD_EXTENSIONS.contains(&s)
+            || crate::media_loader::JP2_EXTENSIONS.contains(&s)
+            || crate::media_loader::EXTRA_IMAGE_EXTENSIONS.contains(&s)
+            || crate::media_loader::VIDEO_EXTENSIONS.contains(&s);
     }
-    false
+    crate::heif_loader::is_heif_image(path)
+        || crate::bng_loader::is_bng_image(path)
+        || crate::dds_loader::is_dds_image(path)
+        || crate::media_loader::is_jxl_image(path)
+        || crate::media_loader::is_psd_image(path)
 }
 
 /// Natural key for alphanumeric sorting (e.g. "image_2.jpg" before "image_10.jpg")
@@ -84,11 +95,13 @@ pub fn scan_directory_images(dir: &Path) -> Vec<PathBuf> {
 
     let mut entries = Vec::new();
     for path in all_files {
-        if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            e.eq_ignore_ascii_case("jpg")
+                || e.eq_ignore_ascii_case("jpeg")
+                || e.eq_ignore_ascii_case("hif")
+                || e.eq_ignore_ascii_case("heic")
+                || e.eq_ignore_ascii_case("heif")
+        }) && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
             && raw_stems.contains(&stem.to_ascii_lowercase())
         {
             continue;
@@ -186,8 +199,28 @@ mod tests {
         assert!(is_supported_image(Path::new("photo.bmp")));
         assert!(is_supported_image(Path::new("photo.tiff")));
         assert!(is_supported_image(Path::new("photo.ico")));
+        assert!(is_supported_image(Path::new("photo.heic")));
+        assert!(is_supported_image(Path::new("photo.HEIC")));
+        assert!(is_supported_image(Path::new("photo.hif")));
+        assert!(is_supported_image(Path::new("photo.HIF")));
+        assert!(is_supported_image(Path::new("photo.heif")));
+        assert!(is_supported_image(Path::new("photo.avif")));
+        assert!(is_supported_image(Path::new("photo.arw")));
+        assert!(is_supported_image(Path::new("photo.crw")));
+        assert!(is_supported_image(Path::new("photo.sr2")));
+        assert!(is_supported_image(Path::new("texture.dds")));
+        assert!(is_supported_image(Path::new("render.exr")));
+        assert!(is_supported_image(Path::new("env.hdr")));
+        assert!(is_supported_image(Path::new("env.pfm")));
+        assert!(is_supported_image(Path::new("pic.jxl")));
+        assert!(is_supported_image(Path::new("art.psd")));
+        assert!(is_supported_image(Path::new("fast.qoi")));
+        assert!(is_supported_image(Path::new("lossless.bng")));
+        assert!(is_supported_image(Path::new("sprite.tga")));
+        assert!(is_supported_image(Path::new("scan.jp2")));
+        assert!(is_supported_image(Path::new("clip.mp4")));
+        assert!(is_supported_image(Path::new("clip.mkv")));
         assert!(!is_supported_image(Path::new("notes.txt")));
-        assert!(!is_supported_image(Path::new("video.mp4")));
     }
 
     #[test]
@@ -219,6 +252,10 @@ mod tests {
         let _ = std::fs::write(temp_dir.join("DSC001.JPG"), b"jpgdata");
         let _ = std::fs::write(temp_dir.join("DSC001.png"), b"pngdata");
 
+        // Create pair: DSC003.CR3 and DSC003.HIF
+        let _ = std::fs::write(temp_dir.join("DSC003.CR3"), b"rawdata3");
+        let _ = std::fs::write(temp_dir.join("DSC003.HIF"), b"hifdata3");
+
         // Create standalone raw: DSC002.NEF
         let _ = std::fs::write(temp_dir.join("DSC002.NEF"), b"rawdata2");
 
@@ -234,10 +271,13 @@ mod tests {
         // DSC001.ARW should be included, companion DSC001.JPG must be omitted
         assert!(filenames.contains(&"DSC001.ARW".to_string()));
         assert!(!filenames.contains(&"DSC001.JPG".to_string()));
+        // DSC003.CR3 should be included, companion DSC003.HIF must be omitted
+        assert!(filenames.contains(&"DSC003.CR3".to_string()));
+        assert!(!filenames.contains(&"DSC003.HIF".to_string()));
         assert!(filenames.contains(&"DSC002.NEF".to_string()));
         assert!(filenames.contains(&"photo.png".to_string()));
         assert!(filenames.contains(&"DSC001.png".to_string()));
-        assert_eq!(scanned.len(), 4);
+        assert_eq!(scanned.len(), 5);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

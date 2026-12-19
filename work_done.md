@@ -341,3 +341,48 @@
 - Updated Cargo package/lockfile and PKGBUILD to 1.0.2. Updated README release and download/checksum links to v1.0.2 and recorded this as a requirement for every future release in agents.md.
 - Fixed release publishing to upload individual SHA256 files advertised by README, alongside the archives and combined checksum list.
 - Validation: optimized 1.0.2 build passed; 33 non-GTK tests rerun, with the GTK regression previously verified on Wayland against the same application code. Clippy with warnings denied, formatting/diff checks, packaging shell syntax, and all six README release URLs pass. Updated the local binary and verified it matches the build.
+
+## Camera Formats & HEIC/HIF Support — 2026-11-10
+- **Native HEIF / HEIC / HIF Decoding & Encoding**:
+  - Created `src/heif_loader.rs` supporting `.heic`, `.heif`, `.hif`, `.heics`, `.heifs`, `.avif`, `.avifs`.
+  - Implemented Engine 1: Direct in-memory zero-copy decoding via dynamic `libheif.so` FFI bindings with full geometric transformations (irot/imir) and 8-bit RGBA interleaved output.
+  - Implemented Engine 2: Triple CLI fallback pipeline (`heif-convert`, `heif-dec`, `magick`, `ffmpeg`) for graceful recovery on corrupted or non-standard streams.
+  - Implemented lossless/high-quality HEIF saving via `heif-enc` and `magick`.
+- **Extended Camera RAW Format Support**:
+  - Expanded `RAW_EXTENSIONS` in `src/raw_loader.rs` with additional common DSLR/mirrorless formats: Canon older RAW (`.crw`), Sony older RAW (`.srf`, `.sr2`), Nikon (`.nrw`), Minolta (`.mrw`), Kodak (`.dcr`, `.kdc`), Mamiya/Leaf (`.mef`, `.mos`), Samsung (`.srw`), Epson (`.erf`), Leica (`.rwl`), Sigma (`.x3f`), Casio (`.bay`), Phase One (`.cap`).
+  - Added format badges for all new RAW types and format indicators in metadata views.
+  - Upgraded companion pairing to automatically pair `RAW + HEIF` and `RAW + HIF` in addition to `RAW + JPG`, eliminating duplicate entries in folders and filmstrips while showing `RAW+HEIF` status badges.
+- **Desktop & System Integration**:
+  - Updated `data/omaview.desktop` MimeType list with `image/heif`, `image/heic`, `image/heic-sequence`, `image/heif-sequence`, `image/avif`, and common camera RAW types.
+  - Configured `omaview.desktop` as system default for `image/heif`, `image/heic`, `image/avif` via `xdg-mime`.
+  - Rebuilt optimized release binary and installed directly to `~/.local/bin/omaview`.
+- **Verification**:
+  - 40 tests passing (including new unit tests for magic header sniffing, HEIC sample decoding, roundtrip saving, companion pairing, and EXIF extraction).
+
+
+## Zeiger-Parity Formats, HDR Float Pipeline, Inspection Tools & Media/Video Support — 2026-12-19
+- **Pure-Rust Codecs & BNG v1 Support**:
+  - Enabled `image` 0.25 features `qoi`, `tga`, `hdr`, `exr`, `dds`, `ff` (plus existing `pnm`), preserving zero extra C build-time dependencies for `.github/workflows/release.yml`.
+  - Added `src/bng_loader.rs`: pure-Rust BNG v1 (BTPNGF) decoder and atomic encoder implementing the public Unlicense specification from `bngformat.org`. Verified against all 10 official BNG test images (`bng_test_images/`).
+- **DDS, JXL, PSD, JP2, PFM, Legacy Rasters & FFmpeg Pipeline**:
+  - Added `src/dds_loader.rs`: DX9/DX10 header parser and subresource extractor supporting mipmaps, texture arrays, cube maps, native float (`RGBA16F`, `RGBA32F`, `RGB32F`, `R16F`, `R32F`), uncompressed formats, and compressed (`BC1–BC7`) decoding via `image` crate + `ffmpeg` fallback.
+  - Added `src/dds_bar.rs`: floating glass DDS Inspector pill with array layer selector, 4×3 cube-net face picker, and mipmap level switcher.
+  - Added `src/media_loader.rs`: FFmpeg / CLI / pure-Rust loader covering `.jxl` (`ffmpeg` / `djxl` / `magick`), `.psd`/`.psb`, `.jp2`/`.j2k`/`.j2c`/`.jpx`/`.jpc`/`.pgx`, `.pfm` (pure-Rust linear float HDR), legacy rasters (`.pcx`, `.sgi`, `.dpx`, `.fits`, `.xbm`, `.xpm`, `.xwd`, `.wbmp`, `.ras`, `.vbn`, `.iff`/`.ilbm`, `.pam`), animated images (`.gif`, `.apng`, animated `.webp`/`.jxl`, `.heics`/`.heifs`/`.avifs` including FFmpeg 8 `apng` / `webp_anim` detection), and video playback/scrubbing/trimming (`.mp4`, `.mkv`, `.mov`, `.webm`, `.avi`, `.m4v`, `.flv`, `.wmv`, `.ts`, `.mts`, `.m2ts`, `.ogv`, `.3gp`, `.3g2`) with optional `ffplay` audio.
+- **HDR Float Pipeline, Expanded Adjustments & Live Histogram**:
+  - Preserved `HdrBuffer` (`Vec<[f32; 4]>`) linear float data on `DecodedImage` for `.exr`, `.hdr`, `.pfm`, and float `.dds` files; rendered linear→sRGB accurately on load and applied linear EV exposure (`2^ev`) before tone-mapping.
+  - Expanded `ImageEdits` and `BottomToolbar` adjustments popover with a live Cairo RGB+Luma **Levels Histogram**, HDR EV readout, **Black Point / Midtones / White Point** Levels, **Hue** (`-180°..+180°`), **Gamma**, **Pixel Grid** toggle, **Auto-Hide Pointer** toggle, and pinned Color Picker button.
+  - Defaulted the Save dialog to **Save Copy…** while preserving **Overwrite** for standard editable formats (and copy-only for RAW/video/PSD/JXL/DDS). Atomic saving added for `.bng` and `.hdr`.
+- **Viewport Inspection, Media Bar & Context Menu**:
+  - Upgraded `src/viewport.rs` with area-averaged mip downscaling (`< 0.5×`), bilinear (`0.5×–2×`), nearest-neighbor (`>= 2×`), fading pixel grid (`8×–24×`), `Fit`/`Fill`/`1:1` modes (`1`/`2`/`3` outside crop mode), auto-hide pointer, and `Alt`-hold / `Shift+C` **Color Picker loupe** (7×7 zoom, Loaded vs Edited swatches, HDR float `> 1.0`, HEX/RGB/Float/Linear/HSV/CSS RGB/CSS HSL copy & format cycling).
+  - Added `src/media_bar.rs`: floating glass pill above the bottom toolbar for animated images and videos (Play/Pause via `Space`, frame stepping `Shift+←`/`Shift+→`, scrubbing slider, speed `0.25×`–`2×`, loop, mute/audio, `[`/`]` trim export via `ffmpeg`, and Export Current Frame).
+  - Added right-click glassmorphic context menu (Copy Image, Copy Path, Copy Filename, Reveal in File Manager, Rename, Set as Wallpaper via `omarchy-theme-bg-set`/`swww`/`hyprpaper`, Export Frame, Save Copy, Move to Trash).
+  - Updated `src/metadata.rs` (precision, DDS, and media metadata), `src/home.rs` (format badges matching `.raw-badge`), `src/shortcuts.rs`, `src/theme.rs` (preserving Omaview's Hyprland translucency `rgba(..., 0.80)`), `data/omaview.desktop` (validated with `desktop-file-validate`), and `README.md`.
+- **Verification**:
+  - `cargo fmt --all --check` and `cargo clippy --all-targets -- -D warnings` pass with zero warnings.
+  - `cargo test` passes 49/49 tests (including `verify_gui_regressions` on Wayland, all 10 official BNG reference images, real EXR/HDR/PFM/QOI/TGA/JP2/PPM/PCX/SGI/JXL/PSD/GIF/APNG/WebP/MP4/WebM fixtures, DDS DX10 RGBA16F cubemap, animated frame decode, video streaming, and clip trimming).
+  - Live Wayland screenshot verification (`grim` + `wtype` + `hyprctl`) caught and fixed 4 UI/shortcut issues:
+    1. Added capture-phase key handling directly on the Adjustments popover (`src/toolbar.rs`) and allowed `Escape`/`a`/`e` past `GtkRange` focus (`src/shortcuts.rs`, `src/window.rs`) so `Escape` and `a`/`e` cleanly dismiss the popover without leaving the viewer.
+    2. Styled `popover.* > contents` and `> arrow` instead of the outer popover container (`src/theme.rs`) and tightened popover scroll height/offset (`src/toolbar.rs`), removing double borders and preventing overlap with the bottom toolbar.
+    3. Vertically centered `.dds-format-badge` (`src/dds_bar.rs`) so `RGBA16F` renders as a sleek pill beside the 4×3 cube-net.
+    4. Lifted Libadwaita toasts (`toastoverlay toast { margin-bottom: 118px; }`) above the floating media bar and bottom toolbar so trim/copy notifications never obscure controls.
+  - Installed optimized stripped release binary (`4.3 MB`) to `~/.local/bin/omaview` and updated `~/.local/share/applications/omaview.desktop`.

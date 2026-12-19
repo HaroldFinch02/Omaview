@@ -140,7 +140,15 @@ impl MetadataPill {
     }
 }
 
-pub fn create_exif_popover(path: &Path, width: u32, height: u32, file_size_str: &str) -> Popover {
+pub fn create_exif_popover(
+    path: &Path,
+    width: u32,
+    height: u32,
+    file_size_str: &str,
+    bit_depth: Option<&str>,
+    dds_info: Option<&crate::dds_loader::DdsInfo>,
+    media_info: Option<&crate::media_loader::MediaInfo>,
+) -> Popover {
     let popover = Popover::new();
     popover.add_css_class("exif-popover");
 
@@ -186,6 +194,60 @@ pub fn create_exif_popover(path: &Path, width: u32, height: u32, file_size_str: 
         &format!("{} × {} px", width, height),
     );
     add_row(&grid, &mut row, "File Size", file_size_str);
+    if let Some(bd) = bit_depth {
+        add_row(&grid, &mut row, "Precision", bd);
+    }
+
+    if let Some(dds) = dds_info {
+        add_row(&grid, &mut row, "DDS Format", &dds.format_name);
+        if dds.mip_count > 1 {
+            add_row(&grid, &mut row, "Mipmaps", &dds.mip_count.to_string());
+        }
+        if dds.array_size > 1 {
+            add_row(&grid, &mut row, "Array Layers", &dds.array_size.to_string());
+        }
+        if dds.is_cubemap {
+            add_row(
+                &grid,
+                &mut row,
+                "Cube Faces",
+                &dds.faces_per_item.to_string(),
+            );
+        }
+    }
+
+    if let Some(media) = media_info {
+        let kind_lbl = match media.kind {
+            crate::media_loader::MediaKind::Video => "Video",
+            crate::media_loader::MediaKind::AnimatedImage => "Animation",
+        };
+        add_row(&grid, &mut row, "Type", kind_lbl);
+        add_row(&grid, &mut row, "Codec", &media.codec);
+        if media.duration_secs > 0.0 {
+            add_row(
+                &grid,
+                &mut row,
+                "Duration",
+                &crate::media_loader::format_duration(media.duration_secs),
+            );
+        }
+        if media.frame_count > 1 {
+            add_row(
+                &grid,
+                &mut row,
+                "Frames",
+                &format!("{} ({:.2} fps)", media.frame_count, media.fps),
+            );
+        }
+        if media.kind == crate::media_loader::MediaKind::Video {
+            add_row(
+                &grid,
+                &mut row,
+                "Audio",
+                if media.has_audio { "Yes" } else { "None" },
+            );
+        }
+    }
 
     if crate::raw_loader::is_raw_image(path) {
         add_row(
@@ -194,9 +256,35 @@ pub fn create_exif_popover(path: &Path, width: u32, height: u32, file_size_str: 
             "RAW Format",
             crate::raw_loader::raw_format_badge(path),
         );
-        if crate::raw_loader::find_companion_jpeg(path).is_some() {
-            add_row(&grid, &mut row, "Companion", "RAW + JPEG");
+        if let Some(companion) = crate::raw_loader::find_companion_jpeg(path) {
+            let is_heif = companion
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| {
+                    e.eq_ignore_ascii_case("hif")
+                        || e.eq_ignore_ascii_case("heic")
+                        || e.eq_ignore_ascii_case("heif")
+                });
+            add_row(
+                &grid,
+                &mut row,
+                "Companion",
+                if is_heif { "RAW + HEIF" } else { "RAW + JPEG" },
+            );
         }
+    } else if crate::heif_loader::is_heif_image(path) {
+        let badge = if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            match ext.to_ascii_lowercase().as_str() {
+                "hif" => "HIF (HEIF)",
+                "heic" => "HEIC",
+                "heif" => "HEIF",
+                "avif" => "AVIF",
+                _ => "HEIF",
+            }
+        } else {
+            "HEIF"
+        };
+        add_row(&grid, &mut row, "Format", badge);
     } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         add_row(&grid, &mut row, "Format", &ext.to_ascii_uppercase());
     }
@@ -228,4 +316,25 @@ pub fn create_exif_popover(path: &Path, width: u32, height: u32, file_size_str: 
     vbox.append(&grid);
     popover.set_child(Some(&vbox));
     popover
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_exif_heic() {
+        let sample = Path::new(
+            "/home/sr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kamadak-exif-0.6.1/tests/exif.heic",
+        );
+        if !sample.exists() {
+            return;
+        }
+
+        let exif = extract_exif(sample);
+        assert!(
+            exif.is_some(),
+            "EXIF should be extractable from HEIC test file"
+        );
+    }
 }

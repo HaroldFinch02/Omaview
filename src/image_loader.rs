@@ -1,5 +1,5 @@
 use crate::util::format_file_size;
-use image::{DynamicImage, GenericImageView, ImageDecoder, ImageReader, RgbaImage};
+use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -73,9 +73,20 @@ struct PendingLoad<T> {
     callbacks: Vec<LoadCallback<T>>,
 }
 
+#[derive(Debug, Clone)]
+pub struct HdrBuffer {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<[f32; 4]>,
+}
+
 pub struct DecodedImage {
     pub path: PathBuf,
     pub image: Arc<DynamicImage>,
+    pub hdr: Option<Arc<HdrBuffer>>,
+    pub dds_info: Option<crate::dds_loader::DdsInfo>,
+    pub media_info: Option<crate::media_loader::MediaInfo>,
+    pub bit_depth_label: Option<String>,
     pub cairo_data: Arc<Vec<u8>>,
     pub width: u32,
     pub height: u32,
@@ -188,24 +199,102 @@ pub fn rgba_to_cairo_surface(rgba: &RgbaImage) -> Result<cairo::ImageSurface, St
     cairo_owned_data_to_surface(data, rgba.width(), rgba.height())
 }
 
+fn dynamic_image_to_hdr(img: &DynamicImage) -> HdrBuffer {
+    let rgba32f = img.to_rgba32f();
+    let (width, height) = rgba32f.dimensions();
+    let pixels = rgba32f.pixels().map(|p| p.0).collect();
+    HdrBuffer {
+        width,
+        height,
+        pixels,
+    }
+}
+
 pub fn load_dynamic_image(path: &Path) -> Result<DynamicImage, String> {
+    if crate::media_loader::is_video_file(path) {
+        return crate::media_loader::decode_frame_at(path, 0.0, Some(1920));
+    }
+
+    if crate::bng_loader::is_bng_image(path) {
+        return crate::bng_loader::load_bng_as_dynamic_image(path);
+    }
+
+    if crate::dds_loader::is_dds_image(path) {
+        return crate::dds_loader::load_dds_subresource(path, 0, 0, 0).map(|(img, _, _)| img);
+    }
+
+    if crate::media_loader::is_pfm_image(path) {
+        return crate::media_loader::load_pfm_as_hdr(path).map(|(img, _)| img);
+    }
+
+    if crate::media_loader::is_jxl_image(path) {
+        return crate::media_loader::load_jxl_as_dynamic_image(path);
+    }
+
+    if crate::media_loader::is_ffmpeg_only_image(path) || crate::media_loader::is_psd_image(path) {
+        return crate::media_loader::load_extended_image(path);
+    }
+
     if crate::raw_loader::is_raw_image(path) {
         return crate::raw_loader::load_raw_as_dynamic_image(path);
     }
 
-    let reader = ImageReader::open(path)
-        .map_err(|e| format!("Cannot open {}: {}", path.display(), e))?
-        .with_guessed_format()
-        .map_err(|e| format!("Cannot guess format for {}: {}", path.display(), e))?;
+    if crate::heif_loader::is_heif_image(path) {
+        return crate::heif_loader::load_heif_as_dynamic_image(path);
+    }
 
-    let mut decoder = reader
-        .into_decoder()
-        .map_err(|e| format!("Cannot decode {}: {e}", path.display()))?;
+    let reader_res = ImageReader::open(path)
+        .map_err(|e| format!("Cannot open {}: {}", path.display(), e))
+        .and_then(|r| {
+            r.with_guessed_format()
+                .map_err(|e| format!("Cannot guess format for {}: {}", path.display(), e))
+        });
+
+    let reader = match reader_res {
+        Ok(r) => r,
+        Err(orig_err) => {
+            if let Ok(img) = crate::heif_loader::load_heif_as_dynamic_image(path) {
+                return Ok(img);
+            }
+            if let Ok(img) = crate::raw_loader::load_raw_as_dynamic_image(path) {
+                return Ok(img);
+            }
+            if let Ok(img) = crate::media_loader::load_extended_image(path) {
+                return Ok(img);
+            }
+            return Err(orig_err);
+        }
+    };
+
+    let decoder_res = reader.into_decoder();
+    let mut decoder = match decoder_res {
+        Ok(d) => d,
+        Err(orig_err) => {
+            if let Ok(img) = crate::heif_loader::load_heif_as_dynamic_image(path) {
+                return Ok(img);
+            }
+            if let Ok(img) = crate::raw_loader::load_raw_as_dynamic_image(path) {
+                return Ok(img);
+            }
+            if let Ok(img) = crate::media_loader::load_extended_image(path) {
+                return Ok(img);
+            }
+            return Err(format!("Cannot decode {}: {orig_err}", path.display()));
+        }
+    };
+
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut image = DynamicImage::from_decoder(decoder)
-        .map_err(|e| format!("Cannot decode {}: {e}", path.display()))?;
+    let mut image = match DynamicImage::from_decoder(decoder) {
+        Ok(img) => img,
+        Err(e) => {
+            if let Ok(img) = crate::media_loader::load_extended_image(path) {
+                return Ok(img);
+            }
+            return Err(format!("Cannot decode {}: {e}", path.display()));
+        }
+    };
     image.apply_orientation(orientation);
     Ok(image)
 }
@@ -221,15 +310,73 @@ pub fn generate_thumbnail(img: &DynamicImage, max_dim: u32) -> DecodedThumbnail 
 }
 
 pub fn load_decoded_image(path: &Path) -> Result<DecodedImage, String> {
-    let img = load_dynamic_image(path)?;
-    let rgba = img.to_rgba8();
-    let (width, height) = img.dimensions();
+    let mut dds_info = None;
+    let mut hdr_buf = None;
+    let mut media_info = None;
+    let mut bit_depth_label = None;
+
+    let img = if crate::dds_loader::is_dds_image(path) {
+        let (img, hdr, info) = crate::dds_loader::load_dds_subresource(path, 0, 0, 0)?;
+        if hdr.is_some() {
+            bit_depth_label = Some(info.format_name.clone());
+        }
+        hdr_buf = hdr;
+        dds_info = Some(info);
+        img
+    } else if crate::media_loader::is_pfm_image(path) {
+        let (img, hdr) = crate::media_loader::load_pfm_as_hdr(path)?;
+        bit_depth_label = Some("32-bit float (HDR)".to_string());
+        hdr_buf = Some(hdr);
+        img
+    } else if crate::media_loader::is_video_file(path) {
+        media_info = crate::media_loader::probe_media(path);
+        crate::media_loader::decode_frame_at(path, 0.0, Some(1920))?
+    } else {
+        let loaded = load_dynamic_image(path)?;
+        if crate::media_loader::is_possibly_animated(path) {
+            media_info = crate::media_loader::probe_media(path);
+        }
+        if crate::media_loader::is_hdr_extension(path)
+            || matches!(
+                loaded,
+                DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_)
+            )
+        {
+            bit_depth_label = Some("32-bit float (HDR)".to_string());
+            hdr_buf = Some(dynamic_image_to_hdr(&loaded));
+        } else if matches!(
+            loaded,
+            DynamicImage::ImageLuma16(_)
+                | DynamicImage::ImageLumaA16(_)
+                | DynamicImage::ImageRgb16(_)
+                | DynamicImage::ImageRgba16(_)
+        ) {
+            bit_depth_label = Some("16-bit".to_string());
+        }
+        loaded
+    };
+
+    let rgba = if let Some(ref hdr) = hdr_buf {
+        crate::image_ops::render_hdr_with_edits(hdr, &crate::image_ops::ImageEdits::default())
+    } else {
+        img.to_rgba8()
+    };
+    let (width, height) = (rgba.width(), rgba.height());
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let cairo_data = rgba_to_argb32_bytes(&rgba);
+    let display_img = if hdr_buf.is_some() {
+        DynamicImage::ImageRgba8(rgba)
+    } else {
+        img
+    };
 
     Ok(DecodedImage {
         path: path.to_path_buf(),
-        image: Arc::new(img),
+        image: Arc::new(display_img),
+        hdr: hdr_buf.map(Arc::new),
+        dds_info,
+        media_info,
+        bit_depth_label,
         cairo_data: Arc::new(cairo_data),
         width,
         height,
@@ -510,7 +657,11 @@ impl ImageCache {
 }
 
 fn decoded_bytes(img: &DecodedImage) -> usize {
-    img.image.as_bytes().len() + img.cairo_data.len()
+    let hdr_bytes = img
+        .hdr
+        .as_ref()
+        .map_or(0, |h| h.pixels.len() * std::mem::size_of::<[f32; 4]>());
+    img.image.as_bytes().len() + img.cairo_data.len() + hdr_bytes
 }
 
 fn put_loaded_image(state: &mut CacheState, path: PathBuf, img: Arc<DecodedImage>) {
@@ -556,6 +707,7 @@ fn put_loaded_thumbnail(state: &mut CacheState, path: PathBuf, thumb: Arc<Decode
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::GenericImageView;
 
     #[test]
     fn jpeg_exif_orientation_is_applied_before_editing() {
@@ -586,6 +738,10 @@ mod tests {
         let image = Arc::new(DecodedImage {
             path: path.clone(),
             image: Arc::new(DynamicImage::new_rgb8(2, 2)),
+            hdr: None,
+            dds_info: None,
+            media_info: None,
+            bit_depth_label: None,
             cairo_data: Arc::new(vec![0; 16]),
             width: 2,
             height: 2,
@@ -679,6 +835,10 @@ mod tests {
             Arc::new(DecodedImage {
                 path: p.to_path_buf(),
                 image: Arc::new(DynamicImage::new_rgb8(1, 1)),
+                hdr: None,
+                dds_info: None,
+                media_info: None,
+                bit_depth_label: None,
                 cairo_data: Arc::new(vec![0; 4]),
                 width: 1,
                 height: 1,
@@ -704,5 +864,127 @@ mod tests {
             "p2 was LRU and should be evicted"
         );
         assert!(cache.get_image(&p3).is_some(), "p3 was just inserted");
+    }
+
+    #[test]
+    fn test_load_heic_decoded_image() {
+        let sample = Path::new(
+            "/home/sr/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/kamadak-exif-0.6.1/tests/exif.heic",
+        );
+        if !sample.exists() {
+            return;
+        }
+
+        let decoded = load_decoded_image(sample);
+        assert!(
+            decoded.is_ok(),
+            "Failed to load decoded HEIC image: {:?}",
+            decoded.err()
+        );
+        let img = decoded.unwrap();
+        assert_eq!(img.width, 64);
+        assert_eq!(img.height, 64);
+        assert_eq!(img.cairo_data.len(), 64 * 64 * 4);
+
+        let surface = cairo_data_to_surface(&img.cairo_data, img.width, img.height);
+        assert!(surface.is_ok());
+    }
+
+    #[test]
+    fn test_real_bng_and_extended_format_fixtures() {
+        let bng_dir = Path::new(
+            "/home/sr/.gemini/antigravity-cli/brain/cf16d161-b3b7-49f2-9077-725e1db3facd/scratch/bng/bng_test_images",
+        );
+        if bng_dir.exists() {
+            let mut checked = 0usize;
+            for entry in std::fs::read_dir(bng_dir).unwrap().flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("bng") {
+                    let bng = load_decoded_image(&p)
+                        .unwrap_or_else(|e| panic!("BNG decode failed for {}: {e}", p.display()));
+                    let png_path = p.with_extension("png");
+                    if png_path.exists() {
+                        let png = image::open(&png_path).unwrap();
+                        assert_eq!((bng.width, bng.height), png.dimensions(), "{}", p.display());
+                    }
+                    checked += 1;
+                }
+            }
+            assert!(checked >= 5, "Expected official BNG test images");
+        }
+
+        let fix_dir = Path::new(
+            "/home/sr/.gemini/antigravity-cli/brain/cf16d161-b3b7-49f2-9077-725e1db3facd/scratch/formats",
+        );
+        if fix_dir.exists() {
+            for name in [
+                "sample.exr",
+                "sample.hdr",
+                "sample.qoi",
+                "sample.tga",
+                "sample.jp2",
+                "sample.ppm",
+                "sample.pcx",
+                "sample.sgi",
+                "sample.jxl",
+                "sample.psd",
+                "sample.pfm",
+                "anim.gif",
+                "anim.apng",
+                "anim.webp",
+                "clip.mp4",
+                "clip.webm",
+            ] {
+                let p = fix_dir.join(name);
+                if p.exists() {
+                    let dec = load_decoded_image(&p)
+                        .unwrap_or_else(|e| panic!("Decode failed for {name}: {e}"));
+                    assert_eq!((dec.width, dec.height), (64, 48), "dims for {name}");
+                    if matches!(name, "sample.exr" | "sample.hdr" | "sample.pfm") {
+                        assert!(dec.hdr.is_some(), "Expected HDR float buffer for {name}");
+                    }
+                    if matches!(
+                        name,
+                        "anim.gif" | "anim.apng" | "anim.webp" | "clip.mp4" | "clip.webm"
+                    ) {
+                        assert!(dec.media_info.is_some(), "Expected MediaInfo for {name}");
+                    }
+                }
+            }
+
+            // Verify animated frame decode & video streaming + trim
+            let gif_frames = crate::media_loader::decode_animated_frames(&fix_dir.join("anim.gif"))
+                .expect("GIF animation frames");
+            assert!(gif_frames.len() > 1);
+
+            let webp_frames =
+                crate::media_loader::decode_animated_frames(&fix_dir.join("anim.webp"))
+                    .expect("WebP animation frames");
+            assert!(webp_frames.len() > 1);
+
+            let apng_frames =
+                crate::media_loader::decode_animated_frames(&fix_dir.join("anim.apng"))
+                    .expect("APNG animation frames");
+            assert!(apng_frames.len() > 1);
+
+            let mut stream = crate::media_loader::VideoStream::open(
+                &fix_dir.join("clip.mp4"),
+                0.0,
+                64,
+                48,
+                64,
+                1.0,
+            )
+            .expect("VideoStream open");
+            assert!(stream.next_frame().is_some());
+            drop(stream);
+
+            let trimmed =
+                std::env::temp_dir().join(format!("omaview-trim-{}.mp4", std::process::id()));
+            crate::media_loader::trim_video(&fix_dir.join("clip.mp4"), &trimmed, 0.2, 0.8)
+                .expect("trim video");
+            assert!(trimmed.exists() && std::fs::metadata(&trimmed).unwrap().len() > 0);
+            let _ = std::fs::remove_file(&trimmed);
+        }
     }
 }
