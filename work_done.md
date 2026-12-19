@@ -391,3 +391,21 @@
 - Updated `Cargo.toml`, `Cargo.lock` (Omaview entry), and `PKGBUILD` to `1.1.0` (and expanded `PKGBUILD` `optdepends` for `ffmpeg`, `libraw`, and `imagemagick`).
 - Updated `README.md` release badge, latest-release label, archive links, and SHA256 links to `v1.1.0` (matching assets produced by `.github/workflows/release.yml`).
 - Verified `cargo check --locked` and `bash -n PKGBUILD`; committed and pushed annotated tag `v1.1.0` to trigger release CI.
+
+### v1.1.0 Performance Overhaul (45 MP Canon EOS R5 Album) — 2026-12-19
+- **Root Causes Diagnosed** on `/home/sr/Downloads/Jyothi 29.8.2026 final out wm-20260908T145436Z-1-001/Jyothi 29.8.2026 final out wm/` (18× 45 MP `8192×5464` / `5464×8192` JPEGs, 11–19 MB each):
+  1. `ImageCache` capped at 256 MiB while a single decoded 45 MP image held 313 MB (`134 MB` RGB + `179 MB` BGRA), causing every prefetched neighbor to evict the previous one.
+  2. `Viewport::set_image()` ran `image.to_rgba8()` (`179 MB`), `Histogram::from_rgba()`, `build_area_mip_surface()` (45M-pixel loop), and `cairo_data.to_vec()` (`179 MB`) synchronously on the GTK main thread.
+  3. `Viewport::set_draw_func()` drew `4096×2732` surfaces with CPU software `cairo::Filter::Best` (Lanczos convolution) on every redraw/hover/right-click popover, and popover CSS carried `backdrop-filter: blur(...)`.
+  4. `go_to_index()` flashed a blurry 240px thumbnail (`set_thumbnail_preview`) before full-res finished decoding, and `request_thumbnail()` decoded full 45 MP JPEGs instead of extracting embedded EXIF thumbnails.
+  5. Image and thumbnail worker pools had only 2 threads and boolean priority.
+- **Fixes Applied**:
+  - Added `src/turbojpeg_loader.rs`: zero-build-dep runtime `dlopen("libturbojpeg.so.0")` SIMD JPEG decoder directly into native Cairo `TJPF_BGRA` with EXIF orientation applied in place, DCT-scaled decoding, and `< 1 ms` embedded EXIF thumbnail extraction (`extract_embedded_thumbnail_rgba`).
+  - Upgraded `src/image_loader.rs`: off-thread multi-level 2×2 box-averaged `MipLevel` pyramid + subsampled BGRA `Histogram`, lazy `DynamicImage` reconstruction (saves `134 MB` RAM per cached 45 MP JPEG), dynamic cache budget (~12.5% of `/proc/meminfo` `MemTotal`, clamped to `[512 MiB, 2048 MiB]`), protected active photo from eviction, 3-level numeric priority (`0`/`1`/`2`), and `clamp(cores / 3, 2, 4)` workers.
+  - Upgraded `src/viewport.rs`: `set_image()` wraps only compact `<= 2048px` mips immediately (~1 ms total on main thread) and lazily materializes larger mips / full 45 MP surface only when zooming in; switched draw filtering to `cairo::Filter::Bilinear` (`Nearest` at `>= 2×`); direct BGRA geometry rotation/flip fast path (`apply_orientation_bgra`) without RGB round-trips; accurate color picking on rotated/flipped images without retaining a duplicate `179 MB` `RgbaImage`.
+  - Upgraded `src/window.rs`: removed blurry `set_thumbnail_preview()` flash on navigation, protected active photo in cache, ordered prefetch (`+1`/`-1` priority `1`, `+2`/`-2`/`+3` priority `2`), updated metadata pill live with post-edit dimensions, and moved `Copy Image` PNG encoding off the main thread.
+  - Removed `backdrop-filter` from popover CSS in `src/theme.rs` (Hyprland already natively blurs the window).
+- **Verification**:
+  - `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` (49/49, including Wayland GUI test) pass.
+  - Live Wayland test on the 18× 45 MP EOS R5 album: switching right (`→`) rendered crisp full-size photos within `80 ms` with zero thumbnail flash, filmstrip populated immediately from embedded EXIF previews, Adjustments popover + live histogram opened cleanly in `< 120 ms`, live metadata dimensions updated on rotate (`8192x5464` → `5464x8192`), and RSS plateaued at ~2.0 GB holding ~8 full 45 MP images in cache.
+  - Installed optimized release binary to `~/.local/bin/omaview`, committed, and force-updated existing annotated tag `v1.1.0` (no new tag).

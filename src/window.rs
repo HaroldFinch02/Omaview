@@ -716,6 +716,7 @@ impl MainWindow {
             self.crop_bar.set_visible(false);
         }
 
+        self.cache.set_protected_path(Some(path.clone()));
         self.filmstrip.set_active_index(index);
         self.viewport.begin_loading();
         self.toolbar.reset_adjustments_ui();
@@ -727,10 +728,6 @@ impl MainWindow {
             self.present_loaded_image(loaded, index, total);
             self.preload_neighbors(index);
             return;
-        }
-
-        if let Some(thumb) = self.cache.get_thumbnail(&path) {
-            self.viewport.set_thumbnail_preview(&thumb);
         }
 
         let path_clone = path.clone();
@@ -817,18 +814,26 @@ impl MainWindow {
                     };
                     let (w, h) = (rgba.width(), rgba.height());
                     let cairo_data = crate::image_loader::rgba_to_argb32_bytes(&rgba);
+                    let mip_levels = Arc::new(crate::image_loader::build_mip_pyramid_bgra(
+                        &cairo_data,
+                        w,
+                        h,
+                    ));
+                    let histogram = crate::image_loader::histogram_from_bgra(&cairo_data, w, h);
                     let decoded = Arc::new(DecodedImage {
                         path: path.clone(),
-                        image: Arc::new(if hdr.is_some() {
+                        image: Some(Arc::new(if hdr.is_some() {
                             image::DynamicImage::ImageRgba8(rgba)
                         } else {
                             img
-                        }),
+                        })),
                         hdr: hdr.map(Arc::new),
                         bit_depth_label: Some(info.format_name.clone()),
                         dds_info: Some(info),
                         media_info: None,
                         cairo_data: Arc::new(cairo_data),
+                        mip_levels,
+                        histogram,
                         width: w,
                         height: h,
                         file_size_formatted: std::fs::metadata(&path)
@@ -1496,23 +1501,36 @@ impl MainWindow {
             "Copy Image",
             false,
             Rc::new(move || {
-                if let Some(rgba) = vp_copy.get_rendered_rgba() {
+                let Some(rgba) = vp_copy.get_rendered_rgba() else {
+                    return;
+                };
+                let (tx, rx) = std::sync::mpsc::channel();
+                crate::image_loader::run_background(move || {
                     let mut png_bytes = Vec::new();
-                    if image::DynamicImage::ImageRgba8((*rgba).clone())
+                    let ok = image::DynamicImage::ImageRgba8((*rgba).clone())
                         .write_to(
                             &mut std::io::Cursor::new(&mut png_bytes),
                             image::ImageFormat::Png,
                         )
-                        .is_ok()
-                    {
+                        .is_ok();
+                    let _ = tx.send(if ok { Some(png_bytes) } else { None });
+                });
+                let win_done = win_ci.clone();
+                glib::timeout_add_local(Duration::from_millis(20), move || match rx.try_recv() {
+                    Ok(Some(png_bytes)) => {
                         let bytes = glib::Bytes::from_owned(png_bytes);
                         let provider = gdk4::ContentProvider::for_bytes("image/png", &bytes);
                         if let Some(display) = gdk4::Display::default() {
                             let _ = display.clipboard().set_content(Some(&provider));
-                            win_ci.show_toast("Image copied to clipboard");
+                            win_done.show_toast("Image copied to clipboard");
                         }
+                        glib::ControlFlow::Break
                     }
-                }
+                    Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        glib::ControlFlow::Break
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                });
             }),
         );
 
@@ -1946,7 +1964,7 @@ impl MainWindow {
                 && let Some(dest_path) = file.path()
             {
                 win_save.save_processed(
-                    loaded.image.clone(),
+                    loaded.dynamic_image(),
                     loaded.hdr.clone(),
                     edits.clone(),
                     dest_path,
@@ -2009,7 +2027,7 @@ impl MainWindow {
             move |response| match response.as_str() {
                 "overwrite" => {
                     win_clone.save_processed(
-                        loaded.image.clone(),
+                        loaded.dynamic_image(),
                         loaded.hdr.clone(),
                         edits.clone(),
                         path_to_save.clone(),
@@ -2123,14 +2141,14 @@ impl MainWindow {
                 .file_name()
                 .and_then(|f| f.to_str())
                 .unwrap_or("");
-            self.metadata_pill.update(
-                filename,
-                loaded.width,
-                loaded.height,
-                zoom_pct,
-                s.current_index,
-                s.paths.len(),
-            );
+            let (rw, rh) = self.viewport.rendered_dimensions();
+            let (w, h) = if rw > 0 && rh > 0 {
+                (rw, rh)
+            } else {
+                (loaded.width, loaded.height)
+            };
+            self.metadata_pill
+                .update(filename, w, h, zoom_pct, s.current_index, s.paths.len());
         }
     }
 
@@ -2151,40 +2169,39 @@ impl MainWindow {
     }
 
     fn preload_neighbors(&self, current_idx: usize) {
-        let (immediate_next, other_paths) = {
+        let (near, far, current_path) = {
             let s = self.state.borrow();
-            let next_p = if current_idx + 1 < s.paths.len() {
-                Some(s.paths[current_idx + 1].clone())
-            } else {
-                None
-            };
-            let mut others = Vec::new();
+            let mut near = Vec::new();
+            let mut far = Vec::new();
+            if current_idx + 1 < s.paths.len() {
+                near.push(s.paths[current_idx + 1].clone());
+            }
             if current_idx > 0 {
-                others.push(s.paths[current_idx - 1].clone());
+                near.push(s.paths[current_idx - 1].clone());
             }
             if current_idx + 2 < s.paths.len() {
-                others.push(s.paths[current_idx + 2].clone());
+                far.push(s.paths[current_idx + 2].clone());
             }
             if current_idx >= 2 {
-                others.push(s.paths[current_idx - 2].clone());
+                far.push(s.paths[current_idx - 2].clone());
             }
             if current_idx + 3 < s.paths.len() {
-                others.push(s.paths[current_idx + 3].clone());
+                far.push(s.paths[current_idx + 3].clone());
             }
-            (next_p, others)
+            (near, far, s.paths.get(current_idx).cloned())
         };
 
-        let mut wanted = other_paths.clone();
-        wanted.extend(immediate_next.iter().cloned());
-        if let Some(path) = self.state.borrow().paths.get(current_idx) {
-            wanted.push(path.clone());
+        let mut wanted = near.clone();
+        wanted.extend(far.iter().cloned());
+        if let Some(cp) = current_path {
+            wanted.push(cp);
         }
         self.cache.retain_image_requests(&wanted);
-        if let Some(path) = immediate_next {
-            self.cache.prefetch_image(path);
+        for path in near {
+            self.cache.prefetch_image_priority(path, 1);
         }
-        for path in other_paths {
-            self.cache.prefetch_image(path);
+        for path in far {
+            self.cache.prefetch_image_priority(path, 2);
         }
     }
 
@@ -2248,7 +2265,7 @@ pub fn verify_gui_regressions() {
             || win.viewport.get_zoom_pct() > 100
     });
     win.viewport.zoom_fit();
-    let image = win.viewport.get_current_image().unwrap().image.clone();
+    let image = win.viewport.get_current_image().unwrap().dynamic_image();
     win.save_processed(
         image,
         None,

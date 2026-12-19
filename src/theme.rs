@@ -262,13 +262,12 @@ popover.context-menu-popover > arrow {{
 }}
 
 popover.adjustments-panel > contents {{
-  background-color: rgba({dbr_255}, {dbg_255}, {dbb_255}, 0.88);
-  background-image: linear-gradient(135deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.02) 100%);
-  backdrop-filter: blur(18px);
+  background-color: rgba({dbr_255}, {dbg_255}, {dbb_255}, 0.90);
+  background-image: linear-gradient(135deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 100%);
   border: 1px solid rgba(255, 255, 255, 0.24);
   border-radius: 16px;
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.60),
-              inset 0 1px 0 rgba(255, 255, 255, 0.40);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.55),
+              inset 0 1px 0 rgba(255, 255, 255, 0.35);
   padding: 12px 14px;
   color: var(--fg);
 }}
@@ -278,25 +277,23 @@ popover.adjustments-panel > contents {{
 }}
 
 popover.exif-popover > contents {{
-  background-color: rgba({dbr_255}, {dbg_255}, {dbb_255}, 0.88);
-  background-image: linear-gradient(135deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.02) 100%);
-  backdrop-filter: blur(18px);
+  background-color: rgba({dbr_255}, {dbg_255}, {dbb_255}, 0.90);
+  background-image: linear-gradient(135deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 100%);
   border: 1px solid rgba(255, 255, 255, 0.24);
   border-radius: 16px;
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.60),
-              inset 0 1px 0 rgba(255, 255, 255, 0.40);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.55),
+              inset 0 1px 0 rgba(255, 255, 255, 0.35);
   padding: 12px 14px;
   color: var(--fg);
 }}
 
 popover.raw-chooser-popover > contents {{
-  background-color: rgba({dbr_255}, {dbg_255}, {dbb_255}, 0.90);
-  background-image: linear-gradient(135deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.02) 100%);
-  backdrop-filter: blur(20px);
+  background-color: rgba({dbr_255}, {dbg_255}, {dbb_255}, 0.92);
+  background-image: linear-gradient(135deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 100%);
   border: 1px solid rgba(255, 255, 255, 0.24);
   border-radius: 16px;
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.60),
-              inset 0 1px 0 rgba(255, 255, 255, 0.40);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.55),
+              inset 0 1px 0 rgba(255, 255, 255, 0.35);
   padding: 10px;
   color: var(--fg);
 }}
@@ -834,11 +831,10 @@ window.dialog button.destructive-action:hover,
 }}
 
 popover.context-menu-popover > contents {{
-  background-color: rgba({dbr_255}, {dbg_255}, {dbb_255}, 0.90);
-  backdrop-filter: blur(18px);
+  background-color: rgba({dbr_255}, {dbg_255}, {dbb_255}, 0.92);
   border: 1px solid rgba(255, 255, 255, 0.24);
   border-radius: 14px;
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.60);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
   padding: 6px;
   color: var(--fg);
 }}

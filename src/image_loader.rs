@@ -1,23 +1,23 @@
+use crate::image_ops::Histogram;
 use crate::util::format_file_size;
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// A fixed number of workers prevents rapid navigation/redraws from flooding the
-/// machine with decoders. Thumbnail work cannot delay full-size images or edits.
-type QueuedJob = (Arc<AtomicBool>, Job);
+/// Numeric priority: lower value runs first (0 = foreground, 1 = immediate neighbor, 2 = outer prefetch).
+type QueuedJob = (Arc<AtomicU8>, Job);
 struct WorkerPool {
     queue: Arc<(Mutex<VecDeque<QueuedJob>>, Condvar)>,
 }
 
 impl WorkerPool {
-    fn new() -> Self {
+    fn new(workers: usize) -> Self {
         let queue = Arc::new((Mutex::new(VecDeque::<QueuedJob>::new()), Condvar::new()));
-        for _ in 0..2 {
+        for _ in 0..workers.max(1) {
             let queue = queue.clone();
             std::thread::spawn(move || {
                 loop {
@@ -27,11 +27,19 @@ impl WorkerPool {
                         while jobs.is_empty() {
                             jobs = ready.wait(jobs).unwrap();
                         }
-                        let idx = jobs
-                            .iter()
-                            .position(|(priority, _)| priority.load(Ordering::Relaxed))
-                            .unwrap_or(0);
-                        jobs.remove(idx).unwrap().1
+                        let mut best_idx = 0usize;
+                        let mut best_prio = u8::MAX;
+                        for (i, (prio, _)) in jobs.iter().enumerate() {
+                            let p = prio.load(Ordering::Relaxed);
+                            if p < best_prio {
+                                best_prio = p;
+                                best_idx = i;
+                                if p == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        jobs.remove(best_idx).unwrap().1
                     };
                     job();
                 }
@@ -40,7 +48,7 @@ impl WorkerPool {
         Self { queue }
     }
 
-    fn submit(&self, priority: Arc<AtomicBool>, job: impl FnOnce() + Send + 'static) {
+    fn submit(&self, priority: Arc<AtomicU8>, job: impl FnOnce() + Send + 'static) {
         self.queue
             .0
             .lock()
@@ -50,26 +58,34 @@ impl WorkerPool {
     }
 }
 
+fn default_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 3).clamp(2, 4))
+        .unwrap_or(2)
+}
+
 pub fn run_background(job: impl FnOnce() + Send + 'static) {
     static POOL: OnceLock<WorkerPool> = OnceLock::new();
-    POOL.get_or_init(WorkerPool::new)
-        .submit(Arc::new(AtomicBool::new(true)), job);
+    POOL.get_or_init(|| WorkerPool::new(2))
+        .submit(Arc::new(AtomicU8::new(0)), job);
 }
 
-fn run_image_job(priority: Arc<AtomicBool>, job: impl FnOnce() + Send + 'static) {
+fn run_image_job(priority: Arc<AtomicU8>, job: impl FnOnce() + Send + 'static) {
     static POOL: OnceLock<WorkerPool> = OnceLock::new();
-    POOL.get_or_init(WorkerPool::new).submit(priority, job);
+    POOL.get_or_init(|| WorkerPool::new(default_worker_count()))
+        .submit(priority, job);
 }
 
-fn run_thumbnail_job(priority: Arc<AtomicBool>, job: impl FnOnce() + Send + 'static) {
+fn run_thumbnail_job(priority: Arc<AtomicU8>, job: impl FnOnce() + Send + 'static) {
     static POOL: OnceLock<WorkerPool> = OnceLock::new();
-    POOL.get_or_init(WorkerPool::new).submit(priority, job);
+    POOL.get_or_init(|| WorkerPool::new(default_worker_count()))
+        .submit(priority, job);
 }
 
 type LoadCallback<T> = Box<dyn FnOnce(Result<Arc<T>, String>) + Send>;
 struct PendingLoad<T> {
     token: Arc<()>,
-    priority: Arc<AtomicBool>,
+    priority: Arc<AtomicU8>,
     callbacks: Vec<LoadCallback<T>>,
 }
 
@@ -80,17 +96,262 @@ pub struct HdrBuffer {
     pub pixels: Vec<[f32; 4]>,
 }
 
+/// Pre-filtered 2x2 area-averaged BGRA mip level (computed off-thread).
+pub struct MipLevel {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Arc<Vec<u8>>,
+    pub scale: f64,
+}
+
 pub struct DecodedImage {
     pub path: PathBuf,
-    pub image: Arc<DynamicImage>,
+    /// Lazily omitted on the TurboJPEG fast path to avoid holding a duplicate
+    /// 134 MB RGB buffer alongside the 179 MB BGRA surface for 45 MP photos.
+    pub image: Option<Arc<DynamicImage>>,
     pub hdr: Option<Arc<HdrBuffer>>,
     pub dds_info: Option<crate::dds_loader::DdsInfo>,
     pub media_info: Option<crate::media_loader::MediaInfo>,
     pub bit_depth_label: Option<String>,
     pub cairo_data: Arc<Vec<u8>>,
+    pub mip_levels: Arc<Vec<MipLevel>>,
+    pub histogram: Histogram,
     pub width: u32,
     pub height: u32,
     pub file_size_formatted: String,
+}
+
+impl DecodedImage {
+    /// Returns the `DynamicImage`, reconstructing it lazily from `cairo_data`
+    /// only when editing or saving a TurboJPEG-decoded image.
+    pub fn dynamic_image(&self) -> Arc<DynamicImage> {
+        if let Some(ref img) = self.image {
+            return img.clone();
+        }
+        Arc::new(DynamicImage::ImageRgba8(bgra_to_rgba_image(
+            &self.cairo_data,
+            self.width,
+            self.height,
+        )))
+    }
+
+    /// Reads straight sRGB `[R, G, B, A]` directly from `cairo_data` in O(1).
+    pub fn sample_rgba(&self, x: u32, y: u32) -> [u8; 4] {
+        if x >= self.width || y >= self.height {
+            return [0, 0, 0, 0];
+        }
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        if let Some(px) = self.cairo_data.get(idx..idx + 4) {
+            let [b, g, r, a] = [px[0], px[1], px[2], px[3]];
+            if a == 255 {
+                [r, g, b, 255]
+            } else if a == 0 {
+                [0, 0, 0, 0]
+            } else {
+                let aa = a as u32;
+                [
+                    (((r as u32) * 255 + aa / 2) / aa).min(255) as u8,
+                    (((g as u32) * 255 + aa / 2) / aa).min(255) as u8,
+                    (((b as u32) * 255 + aa / 2) / aa).min(255) as u8,
+                    a,
+                ]
+            }
+        } else {
+            [0, 0, 0, 0]
+        }
+    }
+}
+
+/// Converts premultiplied little-endian Cairo BGRA bytes to straight RGBA.
+pub fn bgra_to_rgba_image(bgra: &[u8], width: u32, height: u32) -> RgbaImage {
+    let expected = (width as usize) * (height as usize) * 4;
+    if bgra.len() != expected {
+        return RgbaImage::new(width.max(1), height.max(1));
+    }
+    let mut out = vec![0u8; expected];
+    let is_opaque = bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
+    if is_opaque {
+        for (src, dst) in bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<4>().0.iter_mut())
+        {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+    } else {
+        for (src, dst) in bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let a = src[3] as u32;
+            if a == 0 {
+                *dst = [0, 0, 0, 0];
+            } else if a == 255 {
+                *dst = [src[2], src[1], src[0], 255];
+            } else {
+                dst[0] = (((src[2] as u32) * 255 + a / 2) / a).min(255) as u8;
+                dst[1] = (((src[1] as u32) * 255 + a / 2) / a).min(255) as u8;
+                dst[2] = (((src[0] as u32) * 255 + a / 2) / a).min(255) as u8;
+                dst[3] = a as u8;
+            }
+        }
+    }
+    RgbaImage::from_raw(width, height, out).unwrap()
+}
+
+/// Computes an RGB + Luminance histogram directly from Cairo BGRA bytes (subsampled to ~250k px).
+pub fn histogram_from_bgra(bgra: &[u8], width: u32, height: u32) -> Histogram {
+    let mut h = Histogram::default();
+    let total_px = (width as usize).saturating_mul(height as usize);
+    let step = (total_px / 250_000).max(1);
+    for px in bgra.as_chunks::<4>().0.iter().step_by(step) {
+        if px[3] == 0 {
+            continue;
+        }
+        let b = px[0] as usize;
+        let g = px[1] as usize;
+        let r = px[2] as usize;
+        let l = ((77 * r + 150 * g + 29 * b) >> 8).min(255);
+        h.r[r] += 1;
+        h.g[g] += 1;
+        h.b[b] += 1;
+        h.luma[l] += 1;
+    }
+    let mut max_c = 1u32;
+    for i in 0..256 {
+        max_c = max_c.max(h.r[i]).max(h.g[i]).max(h.b[i]).max(h.luma[i]);
+    }
+    h.max_count = max_c;
+    h
+}
+
+fn downsample_half_bgra(src: &[u8], cur_w: usize, cur_h: usize) -> (Vec<u8>, usize, usize) {
+    let mw = (cur_w / 2).max(1);
+    let mh = (cur_h / 2).max(1);
+    let mut next = vec![0u8; mw * mh * 4];
+    for y in 0..mh {
+        let sy0 = y * 2;
+        let sy1 = (sy0 + 1).min(cur_h - 1);
+        let row0 = &src[sy0 * cur_w * 4..(sy0 + 1) * cur_w * 4];
+        let row1 = &src[sy1 * cur_w * 4..(sy1 + 1) * cur_w * 4];
+        let dst_row = &mut next[y * mw * 4..(y + 1) * mw * 4];
+        for x in 0..mw {
+            let sx0 = (x * 2) * 4;
+            let sx1 = (x * 2 + 1).min(cur_w - 1) * 4;
+            let di = x * 4;
+            dst_row[di] =
+                ((row0[sx0] as u32 + row0[sx1] as u32 + row1[sx0] as u32 + row1[sx1] as u32) >> 2)
+                    as u8;
+            dst_row[di + 1] = ((row0[sx0 + 1] as u32
+                + row0[sx1 + 1] as u32
+                + row1[sx0 + 1] as u32
+                + row1[sx1 + 1] as u32)
+                >> 2) as u8;
+            dst_row[di + 2] = ((row0[sx0 + 2] as u32
+                + row0[sx1 + 2] as u32
+                + row1[sx0 + 2] as u32
+                + row1[sx1 + 2] as u32)
+                >> 2) as u8;
+            dst_row[di + 3] = ((row0[sx0 + 3] as u32
+                + row0[sx1 + 3] as u32
+                + row1[sx0 + 3] as u32
+                + row1[sx1 + 3] as u32)
+                >> 2) as u8;
+        }
+    }
+    (next, mw, mh)
+}
+
+/// Builds a crisp 2x2 box-averaged BGRA mip pyramid down until max dimension <= 1024px.
+/// Computed strictly off-thread so the GTK main thread can render at < 2 ms/frame.
+pub fn build_mip_pyramid_bgra(bgra: &[u8], width: u32, height: u32) -> Vec<MipLevel> {
+    let mut levels: Vec<MipLevel> = Vec::new();
+    if width.max(height) < 1024 {
+        return levels;
+    }
+    let mut cur_w = width as usize;
+    let mut cur_h = height as usize;
+    let mut scale = 1.0f64;
+
+    while cur_w.max(cur_h) > 1024 {
+        let src: &[u8] = levels.last().map_or(bgra, |prev| prev.bgra.as_slice());
+        let (next, mw, mh) = downsample_half_bgra(src, cur_w, cur_h);
+        scale *= 0.5;
+        levels.push(MipLevel {
+            width: mw as u32,
+            height: mh as u32,
+            bgra: Arc::new(next),
+            scale,
+        });
+        cur_w = mw;
+        cur_h = mh;
+    }
+    levels
+}
+
+/// Scales a BGRA buffer down using successive halving + nearest-box sampling to fit `max_dim`.
+fn thumbnail_from_bgra(bgra: &[u8], width: u32, height: u32, max_dim: u32) -> DecodedThumbnail {
+    let mut owned: Option<Vec<u8>> = None;
+    let mut cw = width as usize;
+    let mut ch = height as usize;
+    while cw.max(ch) > (max_dim as usize) * 2 {
+        let src = owned.as_deref().unwrap_or(bgra);
+        let (next, mw, mh) = downsample_half_bgra(src, cw, ch);
+        owned = Some(next);
+        cw = mw;
+        ch = mh;
+    }
+    let src = owned.as_deref().unwrap_or(bgra);
+    let scale = (max_dim as f64 / cw.max(ch).max(1) as f64).min(1.0);
+    let tw = ((cw as f64 * scale).round() as u32).max(1);
+    let th = ((ch as f64 * scale).round() as u32).max(1);
+    let mut rgba = vec![0u8; (tw as usize) * (th as usize) * 4];
+    for y in 0..th as usize {
+        let sy = ((y as f64 + 0.5) * ch as f64 / th as f64) as usize;
+        let sy = sy.min(ch - 1);
+        for x in 0..tw as usize {
+            let sx = ((x as f64 + 0.5) * cw as f64 / tw as f64) as usize;
+            let sx = sx.min(cw - 1);
+            let si = (sy * cw + sx) * 4;
+            let di = (y * tw as usize + x) * 4;
+            rgba[di] = src[si + 2];
+            rgba[di + 1] = src[si + 1];
+            rgba[di + 2] = src[si];
+            rgba[di + 3] = src[si + 3];
+        }
+    }
+    DecodedThumbnail {
+        rgba: Arc::new(RgbaImage::from_raw(tw, th, rgba).unwrap()),
+        width: tw,
+        height: th,
+    }
+}
+
+/// Computes RAM cache budget as ~12.5% of total system RAM, clamped to [512 MiB, 2048 MiB].
+fn default_cache_budget_bytes() -> usize {
+    const MIN: usize = 512 * 1024 * 1024;
+    const MAX: usize = 2048 * 1024 * 1024;
+    const FALLBACK: usize = 1024 * 1024 * 1024;
+    let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
+        return FALLBACK;
+    };
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:")
+            && let Some(kb_str) = rest.split_whitespace().next()
+            && let Ok(kb) = kb_str.parse::<u64>()
+        {
+            let total_bytes = kb.saturating_mul(1024);
+            let budget = (total_bytes / 8) as usize;
+            return budget.clamp(MIN, MAX);
+        }
+    }
+    FALLBACK
 }
 
 #[allow(dead_code)]
@@ -310,6 +571,31 @@ pub fn generate_thumbnail(img: &DynamicImage, max_dim: u32) -> DecodedThumbnail 
 }
 
 pub fn load_decoded_image(path: &Path) -> Result<DecodedImage, String> {
+    let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+
+    // Fast path: SIMD libturbojpeg decode directly into native Cairo BGRA (with EXIF orientation).
+    // Avoids retaining a duplicate 134 MB RGB buffer on 45 MP camera JPEGs.
+    if crate::turbojpeg_loader::is_jpeg_extension(path)
+        && let Some((cairo_data, width, height)) = crate::turbojpeg_loader::decode_jpeg_bgra(path)
+    {
+        let mip_levels = Arc::new(build_mip_pyramid_bgra(&cairo_data, width, height));
+        let histogram = histogram_from_bgra(&cairo_data, width, height);
+        return Ok(DecodedImage {
+            path: path.to_path_buf(),
+            image: None,
+            hdr: None,
+            dds_info: None,
+            media_info: None,
+            bit_depth_label: None,
+            cairo_data: Arc::new(cairo_data),
+            mip_levels,
+            histogram,
+            width,
+            height,
+            file_size_formatted: format_file_size(file_size),
+        });
+    }
+
     let mut dds_info = None;
     let mut hdr_buf = None;
     let mut media_info = None;
@@ -362,8 +648,9 @@ pub fn load_decoded_image(path: &Path) -> Result<DecodedImage, String> {
         img.to_rgba8()
     };
     let (width, height) = (rgba.width(), rgba.height());
-    let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let cairo_data = rgba_to_argb32_bytes(&rgba);
+    let mip_levels = Arc::new(build_mip_pyramid_bgra(&cairo_data, width, height));
+    let histogram = histogram_from_bgra(&cairo_data, width, height);
     let display_img = if hdr_buf.is_some() {
         DynamicImage::ImageRgba8(rgba)
     } else {
@@ -372,12 +659,14 @@ pub fn load_decoded_image(path: &Path) -> Result<DecodedImage, String> {
 
     Ok(DecodedImage {
         path: path.to_path_buf(),
-        image: Arc::new(display_img),
+        image: Some(Arc::new(display_img)),
         hdr: hdr_buf.map(Arc::new),
         dds_info,
         media_info,
         bit_depth_label,
         cairo_data: Arc::new(cairo_data),
+        mip_levels,
+        histogram,
         width,
         height,
         file_size_formatted: format_file_size(file_size),
@@ -388,7 +677,9 @@ struct CacheState {
     images: HashMap<PathBuf, Arc<DecodedImage>>,
     image_order: VecDeque<PathBuf>,
     max_images: usize,
+    max_image_bytes: usize,
     image_bytes: usize,
+    protected_path: Option<PathBuf>,
     pending_images: HashMap<PathBuf, PendingLoad<DecodedImage>>,
 
     thumbnails: HashMap<PathBuf, Arc<DecodedThumbnail>>,
@@ -409,13 +700,21 @@ impl ImageCache {
                 images: HashMap::new(),
                 image_order: VecDeque::new(),
                 max_images,
+                max_image_bytes: default_cache_budget_bytes(),
                 image_bytes: 0,
+                protected_path: None,
                 pending_images: HashMap::new(),
                 thumbnails: HashMap::new(),
                 thumbnail_order: VecDeque::new(),
                 max_thumbnails,
                 pending_thumbnails: HashMap::new(),
             })),
+        }
+    }
+
+    pub fn set_protected_path(&self, path: Option<PathBuf>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.protected_path = path;
         }
     }
 
@@ -474,11 +773,16 @@ impl ImageCache {
         path: PathBuf,
         callback: impl FnOnce(Result<Arc<DecodedImage>, String>) + Send + 'static,
     ) {
-        self.request_image_with_priority(path, true, callback);
+        self.request_image_with_priority(path, 0, callback);
     }
 
+    #[allow(dead_code)]
     pub fn prefetch_image(&self, path: PathBuf) {
-        self.request_image_with_priority(path, false, |_| {});
+        self.request_image_with_priority(path, 2, |_| {});
+    }
+
+    pub fn prefetch_image_priority(&self, path: PathBuf, priority_level: u8) {
+        self.request_image_with_priority(path, priority_level.max(1), |_| {});
     }
 
     pub fn retain_image_requests(&self, paths: &[PathBuf]) {
@@ -492,14 +796,15 @@ impl ImageCache {
     fn request_image_with_priority(
         &self,
         path: PathBuf,
-        foreground: bool,
+        priority_level: u8,
         callback: impl FnOnce(Result<Arc<DecodedImage>, String>) + Send + 'static,
     ) {
+        let foreground = priority_level == 0;
         if let Some(image) = self.get_image(&path) {
             callback(Ok(image));
             return;
         }
-        let priority = Arc::new(AtomicBool::new(foreground));
+        let priority = Arc::new(AtomicU8::new(priority_level));
         let token = {
             let mut state = self.state.lock().unwrap();
             // A worker may have finished between the initial lookup and this lock.
@@ -509,9 +814,9 @@ impl ImageCache {
                 return;
             }
             if let Some(pending) = state.pending_images.get_mut(&path) {
-                if foreground {
-                    pending.priority.store(true, Ordering::Relaxed);
-                }
+                pending
+                    .priority
+                    .fetch_min(priority_level, Ordering::Relaxed);
                 if foreground {
                     pending.callbacks.push(Box::new(callback));
                 }
@@ -556,7 +861,6 @@ impl ImageCache {
             let pending = state.pending_images.remove(&path).unwrap();
             // Publish under the same lock as invalidation, preventing stale results.
             if let Ok(ref image) = result {
-                // Use the standard insertion routine on the already locked state.
                 put_loaded_image(&mut state, path, image.clone());
             }
             drop(state);
@@ -571,7 +875,7 @@ impl ImageCache {
         path: PathBuf,
         callback: impl FnOnce(Result<Arc<DecodedThumbnail>, String>) + Send + 'static,
     ) {
-        self.request_thumbnail_with_priority(path, true, callback);
+        self.request_thumbnail_with_priority(path, 0, callback);
     }
 
     pub fn prefetch_thumbnail(
@@ -579,20 +883,20 @@ impl ImageCache {
         path: PathBuf,
         callback: impl FnOnce(Result<Arc<DecodedThumbnail>, String>) + Send + 'static,
     ) {
-        self.request_thumbnail_with_priority(path, false, callback);
+        self.request_thumbnail_with_priority(path, 2, callback);
     }
 
     fn request_thumbnail_with_priority(
         &self,
         path: PathBuf,
-        foreground: bool,
+        priority_level: u8,
         callback: impl FnOnce(Result<Arc<DecodedThumbnail>, String>) + Send + 'static,
     ) {
         if let Some(thumb) = self.get_thumbnail(&path) {
             callback(Ok(thumb));
             return;
         }
-        let priority = Arc::new(AtomicBool::new(foreground));
+        let priority = Arc::new(AtomicU8::new(priority_level));
         let token = {
             let mut state = self.state.lock().unwrap();
             if let Some(thumb) = state.thumbnails.get(&path).cloned() {
@@ -601,9 +905,9 @@ impl ImageCache {
                 return;
             }
             if let Some(pending) = state.pending_thumbnails.get_mut(&path) {
-                if foreground {
-                    pending.priority.store(true, Ordering::Relaxed);
-                }
+                pending
+                    .priority
+                    .fetch_min(priority_level, Ordering::Relaxed);
                 pending.callbacks.push(Box::new(callback));
                 return;
             }
@@ -632,7 +936,40 @@ impl ImageCache {
                 return;
             }
             let result = if let Some(image) = cache.get_image(&path) {
-                Ok(Arc::new(generate_thumbnail(&image.image, 240)))
+                if let Some(smallest) = image.mip_levels.last() {
+                    Ok(Arc::new(thumbnail_from_bgra(
+                        &smallest.bgra,
+                        smallest.width,
+                        smallest.height,
+                        240,
+                    )))
+                } else {
+                    Ok(Arc::new(thumbnail_from_bgra(
+                        &image.cairo_data,
+                        image.width,
+                        image.height,
+                        240,
+                    )))
+                }
+            } else if crate::turbojpeg_loader::is_jpeg_extension(&path) {
+                if let Some((rgba, w, h)) =
+                    crate::turbojpeg_loader::extract_embedded_thumbnail_rgba(&path)
+                {
+                    let img = RgbaImage::from_raw(w, h, rgba).unwrap();
+                    let thumb = image::DynamicImage::ImageRgba8(img).thumbnail(240, 240);
+                    let (tw, th) = (thumb.width(), thumb.height());
+                    Ok(Arc::new(DecodedThumbnail {
+                        rgba: Arc::new(thumb.into_rgba8()),
+                        width: tw,
+                        height: th,
+                    }))
+                } else if let Some((bgra, w, h)) =
+                    crate::turbojpeg_loader::decode_jpeg_scaled_bgra(&path, 240)
+                {
+                    Ok(Arc::new(thumbnail_from_bgra(&bgra, w, h, 240)))
+                } else {
+                    load_dynamic_image(&path).map(|image| Arc::new(generate_thumbnail(&image, 240)))
+                }
             } else {
                 load_dynamic_image(&path).map(|image| Arc::new(generate_thumbnail(&image, 240)))
             };
@@ -657,11 +994,13 @@ impl ImageCache {
 }
 
 fn decoded_bytes(img: &DecodedImage) -> usize {
+    let img_bytes = img.image.as_ref().map_or(0, |i| i.as_bytes().len());
     let hdr_bytes = img
         .hdr
         .as_ref()
         .map_or(0, |h| h.pixels.len() * std::mem::size_of::<[f32; 4]>());
-    img.image.as_bytes().len() + img.cairo_data.len() + hdr_bytes
+    let mip_bytes: usize = img.mip_levels.iter().map(|m| m.bgra.len()).sum();
+    img_bytes + img.cairo_data.len() + hdr_bytes + mip_bytes
 }
 
 fn put_loaded_image(state: &mut CacheState, path: PathBuf, img: Arc<DecodedImage>) {
@@ -673,12 +1012,25 @@ fn put_loaded_image(state: &mut CacheState, path: PathBuf, img: Arc<DecodedImage
         state.image_order.retain(|p| p != &path);
     }
     let bytes = decoded_bytes(&img);
-    // Keep one oversized image so the active image can still be delivered.
     while !state.image_order.is_empty()
         && (state.image_order.len() >= state.max_images
-            || state.image_bytes.saturating_add(bytes) > 256 * 1024 * 1024)
+            || state.image_bytes.saturating_add(bytes) > state.max_image_bytes)
     {
-        if let Some(oldest) = state.image_order.pop_front()
+        // Prefer evicting the oldest non-protected photo so prefetching never
+        // drops the image the user is currently viewing.
+        let evict_pos = state
+            .image_order
+            .iter()
+            .position(|p| state.protected_path.as_ref() != Some(p))
+            .unwrap_or(0);
+        if state.image_order.len() == 1
+            && state.protected_path.as_ref() == state.image_order.front()
+            && state.image_bytes.saturating_add(bytes) > state.max_image_bytes
+        {
+            // Keep protected current photo even if budget is tight.
+            break;
+        }
+        if let Some(oldest) = state.image_order.remove(evict_pos)
             && let Some(old) = state.images.remove(&oldest)
         {
             state.image_bytes -= decoded_bytes(&old);
@@ -737,12 +1089,14 @@ mod tests {
         let path = PathBuf::from("a.png");
         let image = Arc::new(DecodedImage {
             path: path.clone(),
-            image: Arc::new(DynamicImage::new_rgb8(2, 2)),
+            image: Some(Arc::new(DynamicImage::new_rgb8(2, 2))),
             hdr: None,
             dds_info: None,
             media_info: None,
             bit_depth_label: None,
             cairo_data: Arc::new(vec![0; 16]),
+            mip_levels: Arc::new(Vec::new()),
+            histogram: Histogram::default(),
             width: 2,
             height: 2,
             file_size_formatted: "0 B".into(),
@@ -834,12 +1188,14 @@ mod tests {
         let make_dummy = |p: &Path| {
             Arc::new(DecodedImage {
                 path: p.to_path_buf(),
-                image: Arc::new(DynamicImage::new_rgb8(1, 1)),
+                image: Some(Arc::new(DynamicImage::new_rgb8(1, 1))),
                 hdr: None,
                 dds_info: None,
                 media_info: None,
                 bit_depth_label: None,
                 cairo_data: Arc::new(vec![0; 4]),
+                mip_levels: Arc::new(Vec::new()),
+                histogram: Histogram::default(),
                 width: 1,
                 height: 1,
                 file_size_formatted: "1 B".to_string(),

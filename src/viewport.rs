@@ -58,7 +58,8 @@ pub struct ViewportState {
     pub image: Option<Arc<DecodedImage>>,
     pub rendered_surface: Option<cairo::ImageSurface>,
     pub rendered_rgba: Option<Arc<image::RgbaImage>>,
-    pub mip_surface: Option<(cairo::ImageSurface, f64)>, // (half-scale area-averaged surface, scale)
+    /// Lazily materialized Cairo surfaces for precomputed mip levels (scale descending).
+    pub mip_surfaces: Vec<(cairo::ImageSurface, f64)>,
     pub rendered_width: u32,
     pub rendered_height: u32,
 
@@ -132,61 +133,6 @@ fn draw_rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64
     cr.close_path();
 }
 
-/// Generates a clean box-averaged mip surface for sharp zoomed-out display without aliasing.
-fn build_area_mip_surface(rgba: &image::RgbaImage) -> Option<(cairo::ImageSurface, f64)> {
-    let (w, h) = rgba.dimensions();
-    if w < 128 && h < 128 {
-        return None;
-    }
-    let scale = 0.5f64;
-    let mw = (w / 2).max(1);
-    let mh = (h / 2).max(1);
-    let mut data = vec![0u8; (mw as usize) * (mh as usize) * 4];
-    let src = rgba.as_raw();
-    let sw = w as usize;
-    for y in 0..mh as usize {
-        let sy = y * 2;
-        for x in 0..mw as usize {
-            let sx = x * 2;
-            let mut r = 0u32;
-            let mut g = 0u32;
-            let mut b = 0u32;
-            let mut a = 0u32;
-            for dy in 0..2 {
-                let ry = (sy + dy).min(h as usize - 1);
-                for dx in 0..2 {
-                    let rx = (sx + dx).min(sw - 1);
-                    let idx = (ry * sw + rx) * 4;
-                    r += src[idx] as u32;
-                    g += src[idx + 1] as u32;
-                    b += src[idx + 2] as u32;
-                    a += src[idx + 3] as u32;
-                }
-            }
-            let pr = r / 4;
-            let pg = g / 4;
-            let pb = b / 4;
-            let pa = a / 4;
-            let di = (y * mw as usize + x) * 4;
-            if pa == 255 {
-                data[di] = pb as u8;
-                data[di + 1] = pg as u8;
-                data[di + 2] = pr as u8;
-                data[di + 3] = 255;
-            } else if pa == 0 {
-                data[di..di + 4].fill(0);
-            } else {
-                data[di] = ((pb * pa + 127) / 255) as u8;
-                data[di + 1] = ((pg * pa + 127) / 255) as u8;
-                data[di + 2] = ((pr * pa + 127) / 255) as u8;
-                data[di + 3] = pa as u8;
-            }
-        }
-    }
-    let surf = crate::image_loader::cairo_owned_data_to_surface(data, mw, mh).ok()?;
-    Some((surf, scale))
-}
-
 fn map_display_to_original_norm(nx: f64, ny: f64, edits: &ImageEdits) -> (f64, f64) {
     let mut x = nx.clamp(0.0, 0.999999);
     let mut y = ny.clamp(0.0, 0.999999);
@@ -206,16 +152,53 @@ fn map_display_to_original_norm(nx: f64, ny: f64, edits: &ImageEdits) -> (f64, f
     (ox + rx * ow, oy + ry * oh)
 }
 
-fn sample_pixel_pair(s: &ViewportState, px: u32, py: u32) -> Option<(ColorSample, ColorSample)> {
-    let edited_rgba = s.rendered_rgba.as_ref()?;
-    if px >= edited_rgba.width() || py >= edited_rgba.height() {
+fn read_display_pixel(s: &ViewportState, x: u32, y: u32) -> Option<[u8; 4]> {
+    if let Some(ref rgba) = s.rendered_rgba {
+        if x < rgba.width() && y < rgba.height() {
+            return Some(rgba.get_pixel(x, y).0);
+        }
         return None;
     }
-    let ed_px = edited_rgba.get_pixel(px, py).0;
+    if let Some(ref img) = s.image
+        && x < s.rendered_width
+        && y < s.rendered_height
+    {
+        if s.edits.has_geometry_edits() {
+            let nx = (x as f64 + 0.5) / s.rendered_width.max(1) as f64;
+            let ny = (y as f64 + 0.5) / s.rendered_height.max(1) as f64;
+            let (onx, ony) = map_display_to_original_norm(nx, ny, &s.edits);
+            let ox = (onx * img.width as f64)
+                .floor()
+                .clamp(0.0, img.width.saturating_sub(1) as f64) as u32;
+            let oy = (ony * img.height as f64)
+                .floor()
+                .clamp(0.0, img.height.saturating_sub(1) as f64) as u32;
+            return Some(img.sample_rgba(ox, oy));
+        }
+        if x < img.width && y < img.height {
+            return Some(img.sample_rgba(x, y));
+        }
+    }
+    None
+}
+
+fn display_dims(s: &ViewportState) -> Option<(u32, u32)> {
+    if let Some(ref rgba) = s.rendered_rgba {
+        Some(rgba.dimensions())
+    } else if s.rendered_width > 0 && s.rendered_height > 0 {
+        Some((s.rendered_width, s.rendered_height))
+    } else {
+        s.image.as_ref().map(|i| (i.width, i.height))
+    }
+}
+
+fn sample_pixel_pair(s: &ViewportState, px: u32, py: u32) -> Option<(ColorSample, ColorSample)> {
+    let (dw, dh) = display_dims(s)?;
+    let ed_px = read_display_pixel(s, px, py)?;
     let edited_sample = ColorSample::from_u8(ed_px);
 
-    let nx = (px as f64 + 0.5) / edited_rgba.width().max(1) as f64;
-    let ny = (py as f64 + 0.5) / edited_rgba.height().max(1) as f64;
+    let nx = (px as f64 + 0.5) / dw.max(1) as f64;
+    let ny = (py as f64 + 0.5) / dh.max(1) as f64;
     let (onx, ony) = map_display_to_original_norm(nx, ny, &s.edits);
 
     let original_sample = if let Some(ref img) = s.image {
@@ -235,12 +218,11 @@ fn sample_pixel_pair(s: &ViewportState, px: u32, py: u32) -> Option<(ColorSample
             ];
             ColorSample::from_hdr(float_rgba, srgb)
         } else {
-            let ow = img.image.width().max(1);
-            let oh = img.image.height().max(1);
+            let ow = img.width.max(1);
+            let oh = img.height.max(1);
             let ox = (onx * ow as f64).floor().clamp(0.0, (ow - 1) as f64) as u32;
             let oy = (ony * oh as f64).floor().clamp(0.0, (oh - 1) as f64) as u32;
-            let p = image::GenericImageView::get_pixel(&*img.image, ox, oy).0;
-            ColorSample::from_u8(p)
+            ColorSample::from_u8(img.sample_rgba(ox, oy))
         }
     } else {
         edited_sample
@@ -278,9 +260,8 @@ fn draw_color_picker_hud(
     } else {
         edited_sample
     };
-    let rgba = match s.rendered_rgba.as_ref() {
-        Some(r) => r,
-        None => return,
+    let Some((src_w, src_h)) = display_dims(s) else {
+        return;
     };
 
     let card_w = 248.0;
@@ -315,8 +296,8 @@ fn draw_color_picker_hud(
         for dx in -3..=3 {
             let sx = px + dx;
             let sy = py + dy;
-            if sx >= 0 && sy >= 0 && (sx as u32) < rgba.width() && (sy as u32) < rgba.height() {
-                let p = rgba.get_pixel(sx as u32, sy as u32).0;
+            if sx >= 0 && sy >= 0 && (sx as u32) < src_w && (sy as u32) < src_h {
+                let p = read_display_pixel(s, sx as u32, sy as u32).unwrap_or([0, 0, 0, 255]);
                 cr.set_source_rgba(
                     p[0] as f64 / 255.0,
                     p[1] as f64 / 255.0,
@@ -476,7 +457,7 @@ impl Viewport {
             image: None,
             rendered_surface: None,
             rendered_rgba: None,
-            mip_surface: None,
+            mip_surfaces: Vec::new(),
             rendered_width: 0,
             rendered_height: 0,
             edits: ImageEdits::default(),
@@ -547,27 +528,24 @@ impl Viewport {
         let state_draw = state.clone();
         area.set_draw_func(move |_, cr, width, height| {
             let mut s = state_draw.borrow_mut();
-            let surface = match s.rendered_surface.clone() {
-                Some(surf) => surf,
-                None => {
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
-                    cr.select_font_face(
-                        "sans-serif",
-                        cairo::FontSlant::Normal,
-                        cairo::FontWeight::Normal,
+            if s.rendered_width == 0 || s.rendered_height == 0 {
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
+                cr.select_font_face(
+                    "sans-serif",
+                    cairo::FontSlant::Normal,
+                    cairo::FontWeight::Normal,
+                );
+                cr.set_font_size(15.0);
+                let text = "Open an image, video, or drag & drop files here";
+                if let Ok(ext) = cr.text_extents(text) {
+                    cr.move_to(
+                        (width as f64 - ext.width()) / 2.0,
+                        (height as f64 + ext.height()) / 2.0,
                     );
-                    cr.set_font_size(15.0);
-                    let text = "Open an image, video, or drag & drop files here";
-                    if let Ok(ext) = cr.text_extents(text) {
-                        cr.move_to(
-                            (width as f64 - ext.width()) / 2.0,
-                            (height as f64 + ext.height()) / 2.0,
-                        );
-                        let _ = cr.show_text(text);
-                    }
-                    return;
+                    let _ = cr.show_text(text);
                 }
-            };
+                return;
+            }
 
             let iw = s.rendered_width as f64;
             let ih = s.rendered_height as f64;
@@ -586,6 +564,53 @@ impl Viewport {
             let origin_x = (vw - dw) / 2.0 + s.pan_x;
             let origin_y = (vh - dh) / 2.0 + s.pan_y;
 
+            // Pick the smallest pre-filtered mip surface that covers the displayed size;
+            // lazily materialize higher-res mips or the full surface only when zooming in.
+            let target_scale = s.display_zoom;
+            let mut chosen_mip: Option<usize> = None;
+            if target_scale < 0.85 {
+                let mut best_scale = f64::INFINITY;
+                for (i, (_, mscale)) in s.mip_surfaces.iter().enumerate() {
+                    if *mscale >= target_scale && *mscale < best_scale {
+                        best_scale = *mscale;
+                        chosen_mip = Some(i);
+                    }
+                }
+                if chosen_mip.is_none()
+                    && !s.edits.has_any_edits()
+                    && let Some(ref img) = s.image.clone()
+                {
+                    // Check if a larger off-thread mip exists that hasn't been wrapped yet.
+                    let mut best_lvl: Option<&crate::image_loader::MipLevel> = None;
+                    for lvl in img.mip_levels.iter() {
+                        if lvl.scale >= target_scale && best_lvl.is_none_or(|b| lvl.scale < b.scale)
+                        {
+                            best_lvl = Some(lvl);
+                        }
+                    }
+                    if let Some(lvl) = best_lvl
+                        && let Ok(surf) = crate::image_loader::cairo_data_to_surface(
+                            &lvl.bgra, lvl.width, lvl.height,
+                        )
+                    {
+                        s.mip_surfaces.push((surf, lvl.scale));
+                        chosen_mip = Some(s.mip_surfaces.len() - 1);
+                    }
+                }
+            }
+
+            if chosen_mip.is_none()
+                && s.rendered_surface.is_none()
+                && let Some(ref img) = s.image.clone()
+                && let Ok(surf) = crate::image_loader::cairo_data_to_surface(
+                    &img.cairo_data,
+                    img.width,
+                    img.height,
+                )
+            {
+                s.rendered_surface = Some(surf);
+            }
+
             // Soft shadow under image for glassmorphic floating effect
             cr.save().ok();
             draw_rounded_rect(cr, origin_x - 1.0, origin_y + 2.0, dw + 2.0, dh + 3.0, 14.0);
@@ -593,37 +618,31 @@ impl Viewport {
             let _ = cr.fill();
             cr.restore().ok();
 
-            // Draw image with rounded corners and zoom-adaptive filtering:
-            // - Zoomed out (< 0.5x): area-averaged mip surface with Best filter for crispness
-            // - Normal (0.5x .. 2.0x): Bilinear
-            // - Zoomed in (>= 2.0x): Nearest-neighbor for sharp pixel inspection
+            // Draw with Bilinear (fast & sharp on mip levels) or Nearest (>= 2x pixel inspection).
             cr.save().ok();
             draw_rounded_rect(cr, origin_x, origin_y, dw, dh, 12.0);
             cr.clip();
             cr.translate(origin_x, origin_y);
 
-            if s.display_zoom < 0.5
-                && let Some((ref mip, mip_scale)) = s.mip_surface
-            {
+            if let Some(idx) = chosen_mip {
+                let (ref mip, mip_scale) = s.mip_surfaces[idx];
                 let eff_zoom = s.display_zoom / mip_scale;
                 cr.scale(eff_zoom, eff_zoom);
                 let pattern = cairo::SurfacePattern::create(mip);
-                pattern.set_filter(cairo::Filter::Best);
+                pattern.set_filter(cairo::Filter::Bilinear);
                 let _ = cr.set_source(&pattern);
-            } else {
+                let _ = cr.paint();
+            } else if let Some(ref surface) = s.rendered_surface {
                 cr.scale(s.display_zoom, s.display_zoom);
-                let pattern = cairo::SurfacePattern::create(&surface);
-                let filter = if s.display_zoom >= 2.0 {
+                let pattern = cairo::SurfacePattern::create(surface);
+                pattern.set_filter(if s.display_zoom >= 2.0 {
                     cairo::Filter::Nearest
-                } else if s.display_zoom < 0.75 {
-                    cairo::Filter::Best
                 } else {
                     cairo::Filter::Bilinear
-                };
-                pattern.set_filter(filter);
+                });
                 let _ = cr.set_source(&pattern);
+                let _ = cr.paint();
             }
-            let _ = cr.paint();
             cr.restore().ok();
 
             // Optional pixel grid fading smoothly from 8x to 24x zoom
@@ -1308,11 +1327,23 @@ impl Viewport {
     }
 
     pub fn set_image(&self, img: Arc<DecodedImage>) {
-        let rgba = Arc::new(img.image.to_rgba8());
-        let hist = Histogram::from_rgba(&rgba);
-        let mip = build_area_mip_surface(&rgba);
-        let surface =
-            crate::image_loader::cairo_data_to_surface(&img.cairo_data, img.width, img.height).ok();
+        // Materialize ONLY compact mips (<= 2048px) on the main thread (~0.7 ms total).
+        // Larger mips and the full 45 MP surface are wrapped lazily only when zooming in.
+        let mut mip_surfaces = Vec::new();
+        for lvl in img.mip_levels.iter() {
+            if lvl.width.max(lvl.height) <= 2048
+                && let Ok(surf) =
+                    crate::image_loader::cairo_data_to_surface(&lvl.bgra, lvl.width, lvl.height)
+            {
+                mip_surfaces.push((surf, lvl.scale));
+            }
+        }
+        let surface = if mip_surfaces.is_empty() {
+            crate::image_loader::cairo_data_to_surface(&img.cairo_data, img.width, img.height).ok()
+        } else {
+            None
+        };
+        let hist = img.histogram.clone();
 
         let zoom_pct = {
             let mut s = self.state.borrow_mut();
@@ -1323,8 +1354,8 @@ impl Viewport {
             s.rendered_width = img.width;
             s.rendered_height = img.height;
             s.rendered_surface = surface;
-            s.rendered_rgba = Some(rgba);
-            s.mip_surface = mip;
+            s.rendered_rgba = None;
+            s.mip_surfaces = mip_surfaces;
             s.is_fit = true;
             s.fit_mode = FitMode::Fit;
             s.pan_x = 0.0;
@@ -1341,6 +1372,11 @@ impl Viewport {
             cb(hist);
         }
         self.area.queue_draw();
+    }
+
+    pub fn rendered_dimensions(&self) -> (u32, u32) {
+        let s = self.state.borrow();
+        (s.rendered_width, s.rendered_height)
     }
 
     /// Replaces the displayed image pixels directly for animated images & video
@@ -1363,7 +1399,7 @@ impl Viewport {
             s.rendered_height = dh;
             s.rendered_surface = Some(surf);
             s.rendered_rgba = Some(display);
-            s.mip_surface = None;
+            s.mip_surfaces.clear();
             if s.is_fit && (dw != w || dh != h || s.zoom <= 0.0) {
                 s.zoom = compute_fit_scale(
                     self.area.width() as f64,
@@ -1379,28 +1415,61 @@ impl Viewport {
         }
     }
 
-    /// Gets the currently rendered RGBA image (for copying image or exporting frame).
+    /// Gets the currently rendered RGBA image lazily (for Copy Image or Export Frame).
     pub fn get_rendered_rgba(&self) -> Option<Arc<image::RgbaImage>> {
-        self.state.borrow().rendered_rgba.clone()
+        let rendered = self.state.borrow().rendered_rgba.clone();
+        if let Some(rgba) = rendered {
+            return Some(rgba);
+        }
+        let (img, edits) = {
+            let s = self.state.borrow();
+            (s.image.clone()?, s.edits.clone())
+        };
+        let base = Arc::new(crate::image_loader::bgra_to_rgba_image(
+            &img.cairo_data,
+            img.width,
+            img.height,
+        ));
+        if edits.has_any_edits() {
+            Some(Arc::new(
+                crate::image_ops::apply_all_edits(
+                    &image::DynamicImage::ImageRgba8((*base).clone()),
+                    &edits,
+                )
+                .into_rgba8(),
+            ))
+        } else {
+            Some(base)
+        }
     }
 
     /// Silently updates the active `DecodedImage` (e.g., when switching DDS mip/face/layer)
     /// while preserving fit mode.
     pub fn replace_subresource(&self, img: Arc<DecodedImage>) {
         let edits = self.get_edits();
-        let rgba = Arc::new(img.image.to_rgba8());
-        let mip = build_area_mip_surface(&rgba);
-        let hist = Histogram::from_rgba(&rgba);
-        let surface =
-            crate::image_loader::cairo_data_to_surface(&img.cairo_data, img.width, img.height).ok();
+        let mut mip_surfaces = Vec::new();
+        for lvl in img.mip_levels.iter() {
+            if lvl.width.max(lvl.height) <= 2048
+                && let Ok(surf) =
+                    crate::image_loader::cairo_data_to_surface(&lvl.bgra, lvl.width, lvl.height)
+            {
+                mip_surfaces.push((surf, lvl.scale));
+            }
+        }
+        let surface = if mip_surfaces.is_empty() {
+            crate::image_loader::cairo_data_to_surface(&img.cairo_data, img.width, img.height).ok()
+        } else {
+            None
+        };
+        let hist = img.histogram.clone();
         let zoom_pct = {
             let mut s = self.state.borrow_mut();
             s.image = Some(img.clone());
             s.rendered_width = img.width;
             s.rendered_height = img.height;
             s.rendered_surface = surface;
-            s.rendered_rgba = Some(rgba);
-            s.mip_surface = mip;
+            s.rendered_rgba = None;
+            s.mip_surfaces = mip_surfaces;
             if s.is_fit {
                 s.zoom = self.fit_scale(img.width, img.height, s.fit_mode);
                 s.display_zoom = s.zoom;
@@ -1416,23 +1485,6 @@ impl Viewport {
             if let Some(ref cb) = *self.on_histogram.borrow() {
                 cb(hist);
             }
-            self.area.queue_draw();
-        }
-    }
-
-    /// Instantly displays a thumbnail preview while the full-resolution image decodes.
-    pub fn set_thumbnail_preview(&self, thumb: &crate::image_loader::DecodedThumbnail) {
-        if let Ok(surf) = rgba_to_cairo_surface(&thumb.rgba) {
-            let mut s = self.state.borrow_mut();
-            s.rendered_width = thumb.width;
-            s.rendered_height = thumb.height;
-            s.rendered_surface = Some(surf);
-            s.rendered_rgba = Some(thumb.rgba.clone());
-            s.mip_surface = None;
-            s.is_fit = true;
-            s.pan_x = 0.0;
-            s.pan_y = 0.0;
-            drop(s);
             self.area.queue_draw();
         }
     }
@@ -1453,19 +1505,48 @@ impl Viewport {
         let image = loaded.clone();
         let job_edits = edits.clone();
         crate::image_loader::run_background(move || {
-            let processed =
-                apply_all_edits_with_hdr(&image.image, image.hdr.as_deref(), &job_edits);
-            let width = processed.width();
-            let height = processed.height();
-            let rgba = Arc::new(processed.into_rgba8());
-            let hist = Histogram::from_rgba(&rgba);
-            let data = crate::image_loader::rgba_to_argb32_bytes(&rgba);
-            let _ = sender.send((data, rgba, hist, width, height));
+            let pure_geometry = !job_edits.has_adjustments()
+                && job_edits.crop_rect.is_none()
+                && image.hdr.is_none();
+            let (data, width, height, rgba, hist) = if pure_geometry
+                && job_edits.has_geometry_edits()
+            {
+                let mut bgra = (*image.cairo_data).clone();
+                let (mut w, mut h) = (image.width, image.height);
+                let ori = match job_edits.rotation {
+                    90 => 6,
+                    180 => 3,
+                    270 => 8,
+                    _ => 1,
+                };
+                if ori != 1 {
+                    (bgra, w, h) = crate::turbojpeg_loader::apply_orientation_bgra(bgra, w, h, ori);
+                }
+                if job_edits.flip_h {
+                    (bgra, w, h) = crate::turbojpeg_loader::apply_orientation_bgra(bgra, w, h, 2);
+                }
+                if job_edits.flip_v {
+                    (bgra, w, h) = crate::turbojpeg_loader::apply_orientation_bgra(bgra, w, h, 4);
+                }
+                let hist = image.histogram.clone();
+                (bgra, w, h, None, hist)
+            } else {
+                let base = image.dynamic_image();
+                let processed = apply_all_edits_with_hdr(&base, image.hdr.as_deref(), &job_edits);
+                let width = processed.width();
+                let height = processed.height();
+                let rgba = Arc::new(processed.into_rgba8());
+                let hist = Histogram::from_rgba(&rgba);
+                let data = crate::image_loader::rgba_to_argb32_bytes(&rgba);
+                (data, width, height, Some(rgba), hist)
+            };
+            let mips = crate::image_loader::build_mip_pyramid_bgra(&data, width, height);
+            let _ = sender.send((data, mips, rgba, hist, width, height));
         });
         let viewport = self.clone();
         glib::timeout_add_local(Duration::from_millis(8), move || {
             match receiver.try_recv() {
-                Ok((data, rgba, hist, width, height)) => {
+                Ok((data, mips, rgba, hist, width, height)) => {
                     viewport.rendering.set(false);
                     let is_current = viewport
                         .state
@@ -1474,16 +1555,25 @@ impl Viewport {
                         .as_ref()
                         .is_some_and(|current| Arc::ptr_eq(current, &loaded));
                     if is_current && viewport.get_edits() == edits {
+                        let mut mip_surfaces = Vec::new();
+                        for lvl in mips {
+                            if lvl.width.max(lvl.height) <= 2048
+                                && let Ok(surf) = crate::image_loader::cairo_data_to_surface(
+                                    &lvl.bgra, lvl.width, lvl.height,
+                                )
+                            {
+                                mip_surfaces.push((surf, lvl.scale));
+                            }
+                        }
                         if let Ok(surface) =
                             crate::image_loader::cairo_owned_data_to_surface(data, width, height)
                         {
-                            let mip = build_area_mip_surface(&rgba);
                             let mut s = viewport.state.borrow_mut();
                             s.rendered_width = width;
                             s.rendered_height = height;
                             s.rendered_surface = Some(surface);
-                            s.rendered_rgba = Some(rgba);
-                            s.mip_surface = mip;
+                            s.rendered_rgba = rgba;
+                            s.mip_surfaces = mip_surfaces;
                             if s.is_fit {
                                 s.zoom = viewport.fit_scale(width, height, s.fit_mode);
                             }
@@ -1713,7 +1803,7 @@ impl Viewport {
         s.crop_mode = false;
         s.rendered_surface = None;
         s.rendered_rgba = None;
-        s.mip_surface = None;
+        s.mip_surfaces.clear();
         s.rendered_width = 0;
         s.rendered_height = 0;
         drop(s);
