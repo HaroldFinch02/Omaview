@@ -4,7 +4,7 @@
   <img src="data/icons/hicolor/scalable/apps/omaview.svg" alt="Omaview Logo" width="128" height="128" />
   <h3>Dead-simple, instant, theme-aware image viewer for Omarchy Linux under Hyprland</h3>
   <p>
-    <a href="https://github.com/HaroldFinch02/Omaview/releases/tag/v1.1.0"><img src="https://img.shields.io/github/v/release/HaroldFinch02/Omaview?color=7aa2f7&label=Release" alt="Latest Release" /></a>
+    <a href="https://github.com/HaroldFinch02/Omaview/releases/tag/v1.2.0"><img src="https://img.shields.io/github/v/release/HaroldFinch02/Omaview?color=7aa2f7&label=Release" alt="Latest Release" /></a>
     <img src="https://img.shields.io/badge/architecture-x86__64%20%7C%20aarch64-bb9af7" alt="Supported Architectures" />
     <img src="https://img.shields.io/badge/license-MIT-7dcfff" alt="License" />
   </p>
@@ -14,7 +14,7 @@
 
 ## 📦 Downloads & Installation
 
-Latest release: **[v1.1.0](https://github.com/HaroldFinch02/Omaview/releases/tag/v1.1.0)**.
+Latest release: **[v1.2.0](https://github.com/HaroldFinch02/Omaview/releases/tag/v1.2.0)**.
 
 ### Option 1: One-Line Universal Installer (Recommended)
 Automatically detects your architecture (x86_64 or ARM64), downloads the latest binary, and sets up desktop integration:
@@ -27,8 +27,8 @@ Download standalone archives containing the binary, `.desktop` launcher, and ico
 
 | Architecture | Platform | Download Link | Checksum |
 | :--- | :--- | :--- | :--- |
-| **x86_64** (Intel / AMD) | Linux | [omaview-x86_64-linux.tar.gz](https://github.com/HaroldFinch02/Omaview/releases/download/v1.1.0/omaview-x86_64-linux.tar.gz) | [SHA256](https://github.com/HaroldFinch02/Omaview/releases/download/v1.1.0/omaview-x86_64-linux.tar.gz.sha256) |
-| **aarch64** (ARM64 / Pi / Asahi) | Linux | [omaview-aarch64-linux.tar.gz](https://github.com/HaroldFinch02/Omaview/releases/download/v1.1.0/omaview-aarch64-linux.tar.gz) | [SHA256](https://github.com/HaroldFinch02/Omaview/releases/download/v1.1.0/omaview-aarch64-linux.tar.gz.sha256) |
+| **x86_64** (Intel / AMD) | Linux | [omaview-x86_64-linux.tar.gz](https://github.com/HaroldFinch02/Omaview/releases/download/v1.2.0/omaview-x86_64-linux.tar.gz) | [SHA256](https://github.com/HaroldFinch02/Omaview/releases/download/v1.2.0/omaview-x86_64-linux.tar.gz.sha256) |
+| **aarch64** (ARM64 / Pi / Asahi) | Linux | [omaview-aarch64-linux.tar.gz](https://github.com/HaroldFinch02/Omaview/releases/download/v1.2.0/omaview-aarch64-linux.tar.gz) | [SHA256](https://github.com/HaroldFinch02/Omaview/releases/download/v1.2.0/omaview-aarch64-linux.tar.gz.sha256) |
 
 *To install manually from a downloaded archive:*
 ```bash
@@ -163,6 +163,7 @@ Omaview is designed from first principles for **Omarchy Linux** and the **Hyprla
 | <kbd>d</kbd> / <kbd>Delete</kbd> | Move image to Trash (via `gio::File::trash`) |
 | <kbd>g</kbd> | Toggle filmstrip visibility |
 | <kbd>s</kbd> | Save changes (defaults to Save Copy; Overwrite optional) |
+| <kbd>u</kbd> | Check for updates (GitHub Releases with SHA-256 verification) |
 | <kbd>Tab</kbd> / <kbd>z</kbd> | Toggle Zen mode (edge-to-edge view) |
 | <kbd>F11</kbd> | Toggle fullscreen |
 | <kbd>Esc</kbd> | Cancel crop / Close popup / Quit |

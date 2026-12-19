@@ -101,6 +101,7 @@ pub struct MainWindow {
     top_bar: CenterBox,
     bottom_bar: Box,
     btn_home: Button,
+    btn_top_update: Button,
     btn_top_save: Button,
     btn_nav_left: Button,
     btn_nav_right: Button,
@@ -108,6 +109,7 @@ pub struct MainWindow {
     _theme_manager: Rc<ThemeManager>,
     state: Rc<RefCell<WindowState>>,
     media: Rc<RefCell<MediaPlaybackState>>,
+    available_update: Rc<RefCell<Option<crate::updater::ReleaseInfo>>>,
     raw_chooser_popover: Rc<RefCell<Option<Popover>>>,
     context_popover: Rc<RefCell<Option<Popover>>>,
     toast_overlay: libadwaita::ToastOverlay,
@@ -162,6 +164,13 @@ impl MainWindow {
         btn_home.set_valign(gtk4::Align::Center);
         btn_home.set_tooltip_text(Some("Albums / Home (Home / Esc)"));
 
+        let btn_top_update = Button::with_label("Update");
+        btn_top_update.set_has_frame(false);
+        btn_top_update.add_css_class("update-pill-btn");
+        btn_top_update.set_valign(gtk4::Align::Center);
+        btn_top_update.set_tooltip_text(Some("Install latest Omaview update from GitHub (u)"));
+        btn_top_update.set_visible(false);
+
         let btn_top_save = Button::new();
         btn_top_save.set_has_frame(false);
         btn_top_save.add_css_class("save-pill-btn");
@@ -171,6 +180,13 @@ impl MainWindow {
         let save_lbl = Label::new(Some("Save"));
         btn_top_save.set_child(Some(&save_lbl));
         btn_top_save.set_visible(false);
+
+        let top_right_box = Box::new(Orientation::Horizontal, 8);
+        top_right_box.add_css_class("top-bar-box");
+        top_right_box.set_halign(gtk4::Align::End);
+        top_right_box.set_valign(gtk4::Align::Center);
+        top_right_box.append(&btn_top_update);
+        top_right_box.append(&btn_top_save);
 
         top_left_box.append(&btn_home);
         top_left_box.append(metadata_pill.widget());
@@ -206,7 +222,7 @@ impl MainWindow {
         top_bar.set_margin_end(16);
         top_bar.set_start_widget(Some(&top_left_box));
         top_bar.set_center_widget(Some(crop_bar.widget()));
-        top_bar.set_end_widget(Some(&btn_top_save));
+        top_bar.set_end_widget(Some(&top_right_box));
 
         let middle_overlay = Overlay::new();
         middle_overlay.add_css_class("viewer-middle-overlay");
@@ -268,6 +284,7 @@ impl MainWindow {
             top_bar,
             bottom_bar,
             btn_home,
+            btn_top_update,
             btn_top_save,
             btn_nav_left,
             btn_nav_right,
@@ -275,6 +292,7 @@ impl MainWindow {
             _theme_manager: theme_manager,
             state,
             media: Rc::new(RefCell::new(MediaPlaybackState::default())),
+            available_update: Rc::new(RefCell::new(None)),
             raw_chooser_popover: Rc::new(RefCell::new(None)),
             context_popover: Rc::new(RefCell::new(None)),
             toast_overlay,
@@ -283,6 +301,8 @@ impl MainWindow {
 
         win.setup_controllers(&center_column);
         win.setup_signals();
+        #[cfg(not(test))]
+        win.schedule_background_update_check();
 
         ACTIVE_WINDOW.with(|cell| {
             *cell.borrow_mut() = Some(win.clone());
@@ -391,6 +411,9 @@ impl MainWindow {
             win_cb_cancel.handle_action(AppAction::Escape);
         });
 
+        let win_upd = self.clone();
+        self.btn_top_update
+            .connect_clicked(move |_| win_upd.open_update_dialog());
         let win_save_top = self.clone();
         self.btn_top_save
             .connect_clicked(move |_| win_save_top.save_current());
@@ -639,6 +662,7 @@ impl MainWindow {
             AppAction::ToggleZen => self.toggle_zen(),
             AppAction::ToggleFilmstrip => self.toggle_filmstrip(),
             AppAction::Save => self.save_current(),
+            AppAction::CheckUpdates => self.open_update_dialog(),
             AppAction::ShowHelp => show_shortcuts_dialog(&self.window),
             AppAction::ToggleFullscreen => {
                 if self.window.is_fullscreen() {
@@ -1614,6 +1638,15 @@ impl MainWindow {
             }),
         );
 
+        let win_upd_ctx = self.clone();
+        add_item(
+            "Check for Updates…",
+            false,
+            Rc::new(move || {
+                win_upd_ctx.open_update_dialog();
+            }),
+        );
+
         let win_tr = self.clone();
         add_item(
             "Move to Trash",
@@ -1912,6 +1945,43 @@ impl MainWindow {
         }
         let new_idx = curr_idx.min(new_paths.len() - 1);
         self.load_initial_paths(new_paths, new_idx);
+    }
+
+    pub fn open_update_dialog(&self) {
+        let known = self.available_update.borrow().clone();
+        crate::updater::show_update_dialog(&self.window, known);
+    }
+
+    #[cfg(not(test))]
+    fn schedule_background_update_check(&self) {
+        let win = self.clone();
+        glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::updater::check_for_updates());
+            });
+            let w = win.clone();
+            glib::timeout_add_local(Duration::from_millis(100), move || match rx.try_recv() {
+                Ok(Ok(crate::updater::UpdateCheckResult::UpdateAvailable(info))) => {
+                    w.btn_top_update.set_label(&format!("Update {}", info.tag));
+                    w.btn_top_update.set_visible(true);
+                    w.show_toast_with_action(
+                        &format!("Omaview {} is available", info.tag),
+                        "Update…",
+                        {
+                            let w2 = w.clone();
+                            move || w2.open_update_dialog()
+                        },
+                    );
+                    *w.available_update.borrow_mut() = Some(info);
+                    glib::ControlFlow::Break
+                }
+                Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    glib::ControlFlow::Break
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            });
+        });
     }
 
     pub fn update_save_button(&self) {

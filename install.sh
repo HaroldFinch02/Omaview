@@ -40,6 +40,11 @@ DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${TARBALL_NAME
 
 echo "✦ Downloading ${TARBALL_NAME} from GitHub Releases..."
 if curl -fsSL -o "${TMP_DIR}/${TARBALL_NAME}" "${DOWNLOAD_URL}" 2>/dev/null; then
+  if command -v sha256sum >/dev/null 2>&1 \
+    && curl -fsSL -o "${TMP_DIR}/${TARBALL_NAME}.sha256" "${DOWNLOAD_URL}.sha256" 2>/dev/null; then
+    echo "✦ Verifying SHA-256 checksum..."
+    (cd "${TMP_DIR}" && sha256sum -c "${TARBALL_NAME}.sha256")
+  fi
   echo "✦ Extracting release archive..."
   tar -xzf "${TMP_DIR}/${TARBALL_NAME}" -C "${TMP_DIR}"
   EXTRACT_DIR="${TMP_DIR}/omaview-${ARCH}-linux"

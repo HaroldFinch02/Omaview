@@ -862,6 +862,51 @@ toastoverlay toast {{
   background-color: rgba({rr_255}, {rg_255}, {rb_255}, 0.25);
   color: #ffffff;
 }}
+
+.update-pill-btn {{
+  min-height: 34px;
+  padding: 0 14px;
+  border-radius: 10px;
+  background-color: rgba({ar_255}, {ag_255}, {ab_255}, 0.22);
+  border: 1px solid rgba({ar_255}, {ag_255}, {ab_255}, 0.65);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+  font-weight: 600;
+  font-size: 12.5px;
+  letter-spacing: 0.2px;
+  transition: all 150ms ease;
+}}
+
+.update-pill-btn:hover {{
+  background-color: var(--accent);
+  color: {dark_bg};
+  border-color: var(--accent);
+}}
+
+window.update-dialog {{
+  background-color: rgba({dbr_255}, {dbg_255}, {dbb_255}, 0.95);
+  color: var(--fg);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+}}
+
+label.update-subtitle {{
+  color: rgba(235, 239, 248, 0.78);
+  font-size: 12.5px;
+}}
+
+scrolledwindow.update-notes-scroll {{
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background-color: rgba(0, 0, 0, 0.28);
+}}
+
+textview.update-notes-view,
+textview.update-notes-view text {{
+  background: transparent;
+  color: rgba(240, 243, 250, 0.94);
+  font-family: monospace;
+  font-size: 12px;
+}}
 "#,
         accent = accent,
         ar = (ar * 255.0) as u8,

@@ -18,6 +18,7 @@ mod shortcuts;
 mod theme;
 mod toolbar;
 mod turbojpeg_loader;
+mod updater;
 mod util;
 mod viewport;
 mod window;

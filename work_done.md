@@ -409,3 +409,22 @@
   - `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` (49/49, including Wayland GUI test) pass.
   - Live Wayland test on the 18× 45 MP EOS R5 album: switching right (`→`) rendered crisp full-size photos within `80 ms` with zero thumbnail flash, filmstrip populated immediately from embedded EXIF previews, Adjustments popover + live histogram opened cleanly in `< 120 ms`, live metadata dimensions updated on rotate (`8192x5464` → `5464x8192`), and RSS plateaued at ~2.0 GB holding ~8 full 45 MP images in cache.
   - Installed optimized release binary to `~/.local/bin/omaview`, committed, and force-updated existing annotated tag `v1.1.0` (no new tag).
+
+### Release v1.2.0 — In-App GitHub Auto-Updater & Headless Sway Verification — 2026-12-19
+- **In-App Auto-Updater (`src/updater.rs`, `src/window.rs`, `src/shortcuts.rs`, `src/theme.rs`)**:
+  - Added zero-extra-crate GitHub Releases updater checking `https://api.github.com/repos/HaroldFinch02/Omaview/releases/latest` via `curl` against `CARGO_PKG_VERSION`.
+  - Hardened RFC 8259 JSON parsing (`parse_latest_release_json` + depth-aware `extract_assets` so prose mentioning `"assets"` cannot confuse asset lookup), matching exact `.github/workflows/release.yml` output (`omaview-{arch}-linux.tar.gz` + `.sha256` + `omaview-{arch}-linux/{omaview,omaview.desktop,icons/*}`).
+  - Downloads archive, verifies `.sha256` checksum via `sha256sum`, extracts with `tar`, installs atomically via `install -m 755` (falls back to `~/.local/bin/omaview` if current executable dir is read-only), and refreshes desktop entry/icons.
+  - Added background startup update check (1.5s delay, silent on failure/up-to-date), Viewer top-right **Update** pill (`update-pill-btn`), startup toast with `Update…` action, `u` shortcut (`AppAction::CheckUpdates`), right-click context menu entry `"Check for Updates…"`, and glassmorphic **Software Update** modal (`Escape` to close, legible `update-subtitle`, single rounded border `scrolledwindow.update-notes-scroll`, release notes viewer, Release Notes / Update Now / Restart Omaview actions).
+  - Updated `install.sh` to verify `.sha256` checksums via `sha256sum -c` when available.
+- **Release CI & Version Bump**:
+  - Verified both `v1.1.0` GitHub Actions Release runs succeeded and `releases/latest` serves all 5 assets (`omaview-x86_64-linux.tar.gz`, `.sha256`, `omaview-aarch64-linux.tar.gz`, `.sha256`, `SHA256SUMS.txt`).
+  - Bumped `Cargo.toml`, `Cargo.lock`, `PKGBUILD`, and `README.md` (badge, latest label, archive/SHA256 links, `u` shortcut) to `1.2.0`.
+- **Headless Wayland Verification**:
+  - Verified UI end-to-end inside an isolated headless `sway 1.12` session (`WLR_BACKENDS=headless`, temp `XDG_RUNTIME_DIR`, `zwlr_virtual_pointer_v1` + `wtype -s 80`, `grim`) against the 18× 45 MP Canon EOS R5 album:
+    - Window mapped in `229 ms`; `Right` arrow switched to crisp full-res `R5T_7273.jpg` in `80 ms` with zero thumbnail flash.
+    - Real right-click context menu opened cleanly over the photo showing `"Check for Updates…"`.
+    - Direct BGRA rotation (`r`) updated metadata pill to `5464x8192` and surfaced the **Save** pill.
+    - Pressing `u` opened **Software Update**, completed live GitHub check (`You are up to date (latest: v1.1.0).`), and closed cleanly on `Escape`.
+  - Note: `cargo test` includes GTK tests (`home::tests::test_home_expanded_album_logic` and `window::verify_gui_regressions`) that call `.present()`; run them inside an isolated headless Sway display to avoid popping windows on an active desktop.
+  - `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, `cargo check --locked`, `cargo test` (52/52), `bash -n PKGBUILD`, and `bash -n install.sh` pass. Rebuilt release binary and installed to `~/.local/bin/omaview`.

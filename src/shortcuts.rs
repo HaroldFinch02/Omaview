@@ -36,6 +36,7 @@ pub enum AppAction {
     ToggleZen,
     ToggleFilmstrip,
     Save,
+    CheckUpdates,
     OpenExternal,
     OpenExternalChooser,
     ShowHelp,
@@ -119,6 +120,7 @@ pub fn create_key_controller<F: Fn(AppAction) -> glib::Propagation + 'static>(
             Key::g | Key::G => Some(AppAction::ToggleFilmstrip),
 
             Key::s | Key::S => Some(AppAction::Save),
+            Key::u | Key::U => Some(AppAction::CheckUpdates),
             Key::o | Key::O if !is_shift => Some(AppAction::OpenExternal),
             Key::O | Key::o if is_shift => Some(AppAction::OpenExternalChooser),
 
@@ -195,6 +197,7 @@ pub fn show_shortcuts_dialog(parent: &impl IsA<Window>) {
         ("Tab / z", "Zen mode (hide chrome)"),
         ("g", "Toggle filmstrip"),
         ("s / Ctrl+S", "Save changes (Copy / Overwrite)"),
+        ("u", "Check for Omaview updates"),
         ("o / Shift+O", "Open / choose RAW external editor"),
         ("Right-click", "Context menu (copy, reveal, wallpaper)"),
         ("F11", "Toggle fullscreen"),
