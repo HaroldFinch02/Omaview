@@ -386,3 +386,8 @@
     3. Vertically centered `.dds-format-badge` (`src/dds_bar.rs`) so `RGBA16F` renders as a sleek pill beside the 4×3 cube-net.
     4. Lifted Libadwaita toasts (`toastoverlay toast { margin-bottom: 118px; }`) above the floating media bar and bottom toolbar so trim/copy notifications never obscure controls.
   - Installed optimized stripped release binary (`4.3 MB`) to `~/.local/bin/omaview` and updated `~/.local/share/applications/omaview.desktop`.
+
+### Release v1.1.0
+- Updated `Cargo.toml`, `Cargo.lock` (Omaview entry), and `PKGBUILD` to `1.1.0` (and expanded `PKGBUILD` `optdepends` for `ffmpeg`, `libraw`, and `imagemagick`).
+- Updated `README.md` release badge, latest-release label, archive links, and SHA256 links to `v1.1.0` (matching assets produced by `.github/workflows/release.yml`).
+- Verified `cargo check --locked` and `bash -n PKGBUILD`; committed and pushed annotated tag `v1.1.0` to trigger release CI.

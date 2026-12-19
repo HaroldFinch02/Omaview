@@ -1,6 +1,6 @@
 # Maintainer: Omarchy Community <https://github.com/HaroldFinch02/Omaview>
 pkgname=omaview
-pkgver=1.0.2
+pkgver=1.1.0
 pkgrel=1
 pkgdesc="Dead-simple, theme-aware image viewer for Omarchy / Hyprland"
 arch=('x86_64' 'aarch64' 'riscv64')
@@ -8,8 +8,11 @@ url="https://github.com/HaroldFinch02/Omaview"
 license=('MIT')
 depends=('gtk4' 'libadwaita' 'glib2')
 optdepends=(
-    'libheif: HEIC support'
+    'libheif: HEIC/HEIF/AVIF decoding and encoding support'
+    'libraw: Camera RAW decoding support'
     'libjxl: JPEG XL support'
+    'ffmpeg: JXL/PSD/JP2/legacy rasters, animations, and video playback/trimming'
+    'imagemagick: Fallback decoding for PSD and non-standard formats'
 )
 makedepends=('cargo' 'pkgconf')
 source=()
